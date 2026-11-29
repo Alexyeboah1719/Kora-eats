@@ -2,10 +2,10 @@
    Manual payouts only (Paystack Starter account): the admin sends the money by hand from
    the account Paystack settles into, attaches the receipt, records the external reference,
    and only then marks it paid. Nothing is "successful" on approval alone. */
-Dash.register("admin", { id: "withdrawals", label: "Withdrawal mgmt", icon: "bi-send", async render(el) {
-  const STATUS_LABEL = { PENDING_ADMIN_REVIEW: "Pending review", PENDING_APPROVAL: "Pending approval", APPROVED: "Approved",
-                         PROCESSING: "Processing", SUCCESS: "Successful", FAILED: "Failed", REVERSED: "Reversed",
-                         REJECTED: "Rejected", CANCELLED: "Cancelled" };
+Dash.register("admin", { id: "withdrawals", label: "Payout requests", icon: "bi-send", async render(el) {
+  const STATUS_LABEL = { PENDING_ADMIN_REVIEW: "Waiting for you", PENDING_APPROVAL: "Waiting for approval", APPROVED: "Approved",
+                         PROCESSING: "Sending", SUCCESS: "Paid", FAILED: "Failed", REVERSED: "Returned",
+                         REJECTED: "Declined", CANCELLED: "Cancelled" };
   const stClass = (s) => (s === "SUCCESS" ? "" : s === "FAILED" || s === "REVERSED" || s === "REJECTED" ? "bad"
                         : s === "PENDING_ADMIN_REVIEW" || s === "PENDING_APPROVAL" ? "warn" : "");
   const f = { owner_type: "", status: "", date_from: "", date_to: "", min_amount: "", max_amount: "" };
@@ -40,20 +40,20 @@ Dash.register("admin", { id: "withdrawals", label: "Withdrawal mgmt", icon: "bi-
       <td class="small text-break">${App.esc(w.payout_provider || "")} ${App.esc(w.payout_account_masked || "")}<div class="meta">${App.esc(w.payout_account_name || "")}</div></td>
       <td class="small text-nowrap">${App.fmtDate(w.requested_at)}</td>
       <td><span class="status-pill ${stClass(w.status)}">${STATUS_LABEL[w.status] || w.status}</span>
-        ${w.external_reference ? `<div class="meta small">sent ref ${App.esc(w.external_reference)}</div>` : ""}</td>
+        ${w.external_reference ? `<div class="meta small">ref ${App.esc(w.external_reference)}</div>` : ""}</td>
       <td class="small text-end">${w.balance_before != null ? App.money(w.balance_before) : "—"}</td>
-      <td class="small text-end">${App.money(w.owed_to_platform || 0)}${w.cash_in_hand ? ` +${App.money(w.cash_in_hand)} cash` : ""}</td>
+      <td class="small text-end">${App.money(w.owed_to_platform || 0)}${w.cash_in_hand ? ` +${App.money(w.cash_in_hand)} cash held` : ""}</td>
       <td>${actionsFor(w)}</td></tr>`);
 
-    const dPanel = d ? `<div class="chart-box mb-3" id="wd-detail"><h2 class="h6">Withdrawal ${App.esc(d.reference)}</h2>
+    const dPanel = d ? `<div class="chart-box mb-3" id="wd-detail"><h2 class="h6">Payout ${App.esc(d.reference)}</h2>
       <div class="row g-2 small">
         <div class="col-md-6">
-          <div><span class="meta">Recipient:</span> ${App.esc(d.owner)} ${ownerBadge(d.owner_type)} · ${App.esc(d.phone || "—")} ${d.email ? `&lt;${App.esc(d.email)}&gt;` : ""}</div>
-          <div><span class="meta">Payout to:</span> ${App.esc(d.payout.provider_name || d.payout.provider_code)} — <strong>${App.esc(d.payout.account_number)}</strong> (${App.esc(d.payout.account_name)}) · ${d.payout.type === "MOBILE_MONEY" ? "Mobile Money" : "Bank"}</div>
-          <div><span class="meta">Requested:</span> ${App.money(d.amount)} (fee ${App.money(d.fee)}, sends ${App.money(d.you_receive)}) on ${App.fmtDate(d.requested_at)}</div>
-          <div><span class="meta">Balance before:</span> ${d.balance_before != null ? App.money(d.balance_before) : "—"} · <span class="meta">Owes platform:</span> ${App.money(d.owed_to_platform)}${d.cash_in_hand ? ` · <span class="meta">COD cash held:</span> ${App.money(d.cash_in_hand)}` : ""}</div>
-          ${d.funds_available != null ? `<div><span class="meta">Reconciled funds available:</span> <strong>${App.money(d.funds_available)}</strong>${d.amount > d.funds_available
-            ? ` <span class="text-danger">— the reconciled account can't cover this payout; record the settlement first</span>` : ""}</div>` : ""}
+          <div><span class="meta">Who gets paid:</span> ${App.esc(d.owner)} ${ownerBadge(d.owner_type)} · ${App.esc(d.phone || "—")} ${d.email ? `&lt;${App.esc(d.email)}&gt;` : ""}</div>
+          <div><span class="meta">Send money to:</span> ${App.esc(d.payout.provider_name || d.payout.provider_code)} — <strong>${App.esc(d.payout.account_number)}</strong> (${App.esc(d.payout.account_name)}) · ${d.payout.type === "MOBILE_MONEY" ? "Mobile Money" : "Bank"}</div>
+          <div><span class="meta">They asked for:</span> ${App.money(d.amount)} (fee ${App.money(d.fee)}, they get ${App.money(d.you_receive)}) on ${App.fmtDate(d.requested_at)}</div>
+          <div><span class="meta">Wallet balance before:</span> ${d.balance_before != null ? App.money(d.balance_before) : "—"} · <span class="meta">Owes us:</span> ${App.money(d.owed_to_platform)}${d.cash_in_hand ? ` · <span class="meta">Cash they collected:</span> ${App.money(d.cash_in_hand)}` : ""}</div>
+          ${d.funds_available != null ? `<div><span class="meta">Money you've received that can cover this:</span> <strong>${App.money(d.funds_available)}</strong>${d.amount > d.funds_available
+            ? ` <span class="text-danger">— not enough yet; record the Paystack payout or cash receipt first</span>` : ""}</div>` : ""}
           ${d.approved_by ? `<div class="meta">Approved by ${App.esc(d.approved_by)}</div>` : ""}
           ${d.paid_by ? `<div class="meta">Paid by ${App.esc(d.paid_by)}</div>` : ""}
         </div>
@@ -86,8 +86,8 @@ Dash.register("admin", { id: "withdrawals", label: "Withdrawal mgmt", icon: "bi-
       </div>
       ${dPanel}
       <div class="chart-box"><h2 class="h6">Payout requests</h2>
-        ${rows.length ? Dash.table(["Reference", "Who", "Amount", "Pays to", "Requested", "Status", "Balance before", "Owes/Cash", ""], rows)
-          : App.empty("bi-send", "No withdrawal requests", "Vendor and rider payout requests will appear here.")}</div>`;
+        ${rows.length ? Dash.table(["Reference", "Who", "Amount", "Send money to", "Requested", "Status", "Wallet balance", "Owes us / cash held", ""], rows)
+          : App.empty("bi-send", "No payout requests", "When a vendor or rider asks to withdraw, it shows up here for you to approve and pay.")}</div>`;
 
     document.getElementById("f-go")?.addEventListener("click", () => {
       f.owner_type = document.getElementById("f-owner").value; f.status = document.getElementById("f-status").value;

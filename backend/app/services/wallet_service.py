@@ -5,7 +5,7 @@ import logging
 from datetime import timedelta
 from decimal import Decimal
 
-from sqlalchemy import func, select, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -97,8 +97,10 @@ def balances(db: Session, account_id: int, now=None) -> dict:
     
     total = available + pending
     
-    # Cash physically in the rider's hand: COD collections are negative ledger entries,
-    # remittances positive, so the negated net is what is still unremitted.
+    # Cash physically in the rider's/vendor's hand that is still owed back: COD collections
+    # are negative ledger entries, remittances positive, so the negated net is what is still
+    # unremitted. The owner's own keep on each COD order (their DELIVERY_PAY / food-sale
+    # entries) is subtracted - that cash was already theirs, never owed to the platform.
     cash_net = db.scalar(
         select(func.sum(LedgerEntry.amount))
         .where(
@@ -106,7 +108,18 @@ def balances(db: Session, account_id: int, now=None) -> dict:
             LedgerEntry.kind.in_([LedgerKind.COD_CASH_COLLECTED, LedgerKind.COD_REMITTANCE])
         )
     ) or Decimal("0")
-    cash_in_hand = -cash_net
+    cod_order_ids = select(LedgerEntry.order_id).where(
+        LedgerEntry.account_id == account_id, LedgerEntry.kind == LedgerKind.COD_CASH_COLLECTED,
+        LedgerEntry.order_id.is_not(None))
+    kept = db.scalar(
+        select(func.coalesce(func.sum(LedgerEntry.amount), 0))
+        .where(
+            LedgerEntry.account_id == account_id,
+            LedgerEntry.order_id.in_(cod_order_ids),
+            LedgerEntry.kind.notin_([LedgerKind.COD_CASH_COLLECTED, LedgerKind.COD_REMITTANCE])
+        )
+    ) or Decimal("0")
+    cash_in_hand = -cash_net - kept
     
     earning_kinds = [LedgerKind.ORDER_SALE, LedgerKind.ORDER_COMMISSION, LedgerKind.DISCOUNT_FUNDING,
                      LedgerKind.DELIVERY_PAY, LedgerKind.DELIVERY_COMMISSION, LedgerKind.COD_CASH_COLLECTED,
@@ -522,95 +535,63 @@ def process_cod_remittance(
     amount: Decimal,
     reference: str,
 ) -> tuple[Decimal, Decimal]:
-    """Process rider remitting COD cash to the platform.
-    
-    When a rider pays the platform for COD cash collected:
-    1. Record COD_REMITTANCE (+amount to rider wallet)
-    2. For each COD order, deduct commission and give rider their share
-    3. Record platform commission
-    
-    Returns (amount_processed, rider_net_earnings)
+    """Settle COD cash a rider handed over, oldest orders first.
+
+    Each completed COD delivery order leaves a COD_CASH_COLLECTED entry for the full
+    amount collected. What the rider actually owes back per order is the collected
+    total minus their own keep (the DELIVERY_PAY entry posted at completion) minus
+    whatever was already remitted against that order. Commission was already booked
+    when the order completed, so a remittance only posts COD_REMITTANCE entries -
+    it never touches commission again.
+
+    Returns (amount_settled, Decimal("0")).
     """
-    settings = get_settings()
-    
-    # Get rider wallet
     wallet = db.scalar(
         select(WalletAccount).where(
             WalletAccount.owner_type == WalletOwner.RIDER,
             WalletAccount.rider_id == rider_id
         )
     )
-    
     if not wallet:
         raise ValueError("Rider wallet not found")
-    
-    # Get all unremitted COD collections
-    cod_collections = db.scalars(
-        select(LedgerEntry).where(
-            LedgerEntry.account_id == wallet.id,
-            LedgerEntry.kind == LedgerKind.COD_CASH_COLLECTED,
-            LedgerEntry.withdrawal_id.is_(None)  # Not yet remitted
-        )
+
+    # Per-order COD position: collected (positive), keep, already remitted.
+    rows = db.execute(
+        select(LedgerEntry.order_id,
+               func.sum(case((LedgerEntry.kind == LedgerKind.COD_CASH_COLLECTED, -LedgerEntry.amount), else_=0)),
+               func.sum(case((LedgerEntry.kind == LedgerKind.DELIVERY_PAY, LedgerEntry.amount), else_=0)),
+               func.sum(case((LedgerEntry.kind == LedgerKind.COD_REMITTANCE, LedgerEntry.amount), else_=0)))
+        .where(LedgerEntry.account_id == wallet.id,
+               LedgerEntry.kind.in_([LedgerKind.COD_CASH_COLLECTED, LedgerKind.COD_REMITTANCE, LedgerKind.DELIVERY_PAY]),
+               LedgerEntry.order_id.is_not(None))
+        .group_by(LedgerEntry.order_id)
+        .order_by(LedgerEntry.order_id)
     ).all()
-    
-    if not cod_collections:
-        raise ValueError("No unremitted COD collections found")
-    
+
     available_at = utcnow()
+    remaining = q(amount)
     total_processed = Decimal("0")
-    rider_net = Decimal("0")
-    
-    # Process each COD collection
-    for collection in cod_collections:
-        if total_processed >= amount:
+    for order_id, collected, kept, remitted in rows:
+        if remaining <= 0:
             break
-        
-        delivery_fee = abs(collection.amount)
-        rider_share_percent = settings.rider_share_percent
-        rider_share = delivery_fee * Decimal(str(rider_share_percent / 100))
-        platform_share = delivery_fee - rider_share
-        
-        # Mark this collection as remitted by linking to a withdrawal
-        # For now, we'll just add the remittance entry
+        outstanding = q(collected - kept - remitted)
+        if outstanding <= 0:
+            continue
+        pay = min(remaining, outstanding)
         db.add(LedgerEntry(
             account_id=wallet.id,
-            order_id=collection.order_id,
+            order_id=order_id,
             kind=LedgerKind.COD_REMITTANCE,
-            amount=delivery_fee,
+            amount=pay,
             available_at=available_at,
-            note=f"COD remittance via {reference}"
+            note=f"COD cash handed in ({reference})"
         ))
-        
-        # Deduct platform commission
-        db.add(LedgerEntry(
-            account_id=wallet.id,
-            order_id=collection.order_id,
-            kind=LedgerKind.DELIVERY_COMMISSION,
-            amount=-platform_share,
-            available_at=available_at,
-            note=f"Platform commission on COD delivery fee ({100 - rider_share_percent}%)"
-        ))
-        
-        # Record platform commission
-        platform_wallet = platform_account(db)
-        
-        db.add(LedgerEntry(
-            account_id=platform_wallet.id,
-            order_id=collection.order_id,
-            kind=LedgerKind.DELIVERY_COMMISSION,
-            amount=platform_share,
-            available_at=available_at,
-            note=f"Rider COD commission from order #{collection.order_id}"
-        ))
-        
-        total_processed += delivery_fee
-        rider_net += rider_share
-        
-        logger.info(f"Processed COD remittance for order {collection.order_id}: GH₵{delivery_fee:.2f} collected, GH₵{platform_share:.2f} commission, GH₵{rider_share:.2f} to rider")
-    
+        remaining -= pay
+        total_processed += pay
+        logger.info(f"Settled COD remittance for order {order_id}: GH₵{pay:.2f} of GH₵{outstanding:.2f} owed")
+
     db.commit()
-    
-    return total_processed, rider_net
+    return total_processed, Decimal("0")
 
 
 # ------------------------------------------------------------------ posting earnings when an order completes

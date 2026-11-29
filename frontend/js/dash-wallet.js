@@ -2,11 +2,11 @@
    /vendor/wallet and /rider/wallet: balance, payout account, withdrawal rules, statement. */
 (() => {
   const KIND_LABEL = {
-    ORDER_SALE: "Food sales", ORDER_COMMISSION: "Commission", DISCOUNT_FUNDING: "Coupon you funded",
-    DELIVERY_PAY: "Delivery fee", DELIVERY_COMMISSION: "Platform deduction", PLATFORM_DISCOUNT: "Platform coupon cost",
-    COD_CASH_COLLECTED: "COD cash collected", COD_REMITTANCE: "COD remitted", COD_REFUSED_LOSS: "COD refused loss",
+    ORDER_SALE: "Money from food sales", ORDER_COMMISSION: "Commission for KORA EATS", DISCOUNT_FUNDING: "Coupon cost you covered",
+    DELIVERY_PAY: "Money from delivery fees", DELIVERY_COMMISSION: "KORA EATS cut of the fee", PLATFORM_DISCOUNT: "Coupon cost (KORA EATS)",
+    COD_CASH_COLLECTED: "Cash collected from customer", COD_REMITTANCE: "Cash handed in", COD_REFUSED_LOSS: "Customer didn't pay (COD)",
     WITHDRAWAL: "Withdrawal", WITHDRAWAL_FEE: "Withdrawal fee", WITHDRAWAL_REVERSAL: "Withdrawal returned",
-    REFUND_REVERSAL: "Refund reversal", ADJUSTMENT: "Adjustment",
+    REFUND_REVERSAL: "Earnings taken back for a refund", ADJUSTMENT: "Manual correction by admin",
   };
   const WD_LABEL = { PENDING_ADMIN_REVIEW: "With our team", PENDING_APPROVAL: "Checking", APPROVED: "Approved", PROCESSING: "Sending", SUCCESS: "Paid out",
                      FAILED: "Failed", REVERSED: "Returned", REJECTED: "Declined", CANCELLED: "Cancelled" };
@@ -39,14 +39,14 @@
         const b = w.balance, e = w.eligibility, pa = w.payout_account;
         const statCells = [
           Dash.stat(App.money(b.lifetime_earnings ?? b.total), prefix === "/rider" ? "Total delivery earnings" : "Total earnings"),
-          Dash.stat(App.money(b.available), "Available balance"),
-          Dash.stat(App.money(b.pending), "Pending earnings"),
-          Dash.stat(App.money(b.commission_paid || 0), prefix === "/rider" ? "Rider commissions" : "Commission deductions"),
-          Dash.stat(App.money(w.total_withdrawn || 0), "Total withdrawals"),
-          prefix === "/rider" ? Dash.stat(App.money(b.cash_in_hand), "COD cash to remit") : Dash.stat(App.money(b.withdrawable), "Can withdraw"),
+          Dash.stat(App.money(b.available), "Ready to withdraw"),
+          Dash.stat(App.money(b.pending), "Still held (not ready yet)"),
+          Dash.stat(App.money(b.commission_paid || 0), prefix === "/rider" ? "KORA EATS cut" : "Commission paid to KORA EATS"),
+          Dash.stat(App.money(w.total_withdrawn || 0), "Total withdrawn"),
+          prefix === "/rider" ? Dash.stat(App.money(b.cash_in_hand), "Cash you must hand in") : Dash.stat(App.money(b.withdrawable), "Can withdraw now"),
         ];
         if ((w.owed_to_platform || 0) > 0)
-          statCells.push(Dash.stat(App.money(w.owed_to_platform), "Outstanding balance owed"));
+          statCells.push(Dash.stat(App.money(w.owed_to_platform), "You owe KORA EATS"));
         const reasons = e.reasons.length ? `<div class="alert alert-warning py-2 small mb-2">${e.reasons.map((r) => `<div><i class="bi bi-exclamation-triangle"></i> ${App.esc(r)}</div>`).join("")}</div>` : "";
         const infos = e.info.length ? `<ul class="meta mb-2 ps-3">${e.info.map((i) => `<li>${App.esc(i)}</li>`).join("")}</ul>` : "";
         const paHtml = pa
@@ -68,8 +68,11 @@
         el.innerHTML = `
           <div class="stat-grid">${statCells.join("")}</div>
           ${(w.owed_to_platform || 0) > 0 ? `<div class="alert alert-warning py-2 small mb-2"><i class="bi bi-exclamation-triangle"></i> You owe KORA EATS <strong>${App.money(w.owed_to_platform)}</strong> — it's deducted automatically from your next earnings.</div>` : ""}
+          ${prefix === "/rider" && (b.cash_in_hand || 0) > 0 ? `<div class="chart-box mb-3"><h2 class="h6">Cash you collected</h2>
+            <p class="small mb-2">You collected <strong>${App.money(b.cash_in_hand)}</strong> cash from customers. This is kept separate from your wallet earnings and from Paystack. When you hand it to KORA EATS, record it here.</p>
+            <button class="btn btn-dark btn-sm" id="wd-cash"><i class="bi bi-cash"></i> I've handed in cash</button></div>` : ""}
           <p class="meta mb-2">${App.esc(w.explain || "")}${w.rates ? ` &middot; ${w.rates.commission_percent !== undefined ? w.rates.commission_percent + "% commission" : w.rates.deduction_percent + "% deduction"}` : ""}</p>
-          <div class="chart-box mb-3"><h2 class="h6">Payout account</h2>${paHtml}</div>
+          <div class="chart-box mb-3"><h2 class="h6">Where we send your money</h2>${paHtml}</div>
           <div class="chart-box mb-3"><h2 class="h6">Withdraw</h2>
             ${reasons}${infos}
             <div class="d-flex align-items-center gap-2 flex-wrap">
@@ -77,15 +80,27 @@
               <button class="btn btn-dark btn-sm ms-auto" id="wd-go" ${e.can_withdraw ? "" : "disabled"}>Withdraw</button>
             </div></div>
           <div class="chart-box mb-3"><h2 class="h6">Withdrawal history</h2>
+            <div class="small meta mb-2">Approved withdrawals are sent by our team by hand — "With our team" means we're reviewing it, "Sending" means the money is on its way.</div>
             ${wds.length ? Dash.table(["Requested", "Amount", "Fee", "You receive", "Status", "Note", ""], wds.map((x) => `<tr><td class="small">${App.fmtDate(x.requested_at)}</td><td>${App.money(x.amount)}</td><td>${App.money(x.fee)}</td><td>${App.money(x.you_receive)}</td>
               <td><span class="status-pill ${wdClass(x.status)}">${WD_LABEL[x.status] || x.status}</span>${x.failure_reason ? `<div class="meta small">${App.esc(x.failure_reason)}</div>` : ""}</td><td class="small">${App.esc(x.reference || "")}${x.external_reference ? ` &middot; ${App.esc(x.external_reference)}` : ""}</td>
               <td>${x.status === "PENDING_ADMIN_REVIEW" ? `<button class="btn btn-sm btn-outline-danger" data-wd-cancel="${x.id}">Cancel</button>` : ""}</td></tr>`))
             : App.empty("bi-wallet2", "No withdrawals yet", "")}</div>
-          ${upRows.length ? `<div class="chart-box mb-3"><h2 class="h6">In progress — what you'll earn</h2>
+          ${upRows.length ? `<div class="chart-box mb-3"><h2 class="h6">Orders in progress — what you'll earn</h2>
             ${Dash.table(["Order", "Status", "You'll earn", ""], upRows)}</div>` : ""}
-          <div class="chart-box"><h2 class="h6">Statement</h2>
+          <div class="chart-box"><h2 class="h6">Earnings statement</h2>
             ${groups.length ? Dash.table(["When", "Order", "Status", "Breakdown", "Net", "Note"], groups) : App.empty("bi-journal-text", "Nothing here yet", "Your sales, deliveries and payouts will appear here.")}</div>`;
 
+        const cashBtn = el.querySelector("#wd-cash");
+        if (cashBtn) cashBtn.addEventListener("click", async () => {
+          const vals = await Dash.formModal({ title: "Record cash you handed in", submitLabel: "Record", fields: [
+            { name: "amount", label: `Amount handed in (GH₵) — you hold ${Number(b.cash_in_hand).toFixed(2)}`, type: "number", required: true, step: "0.01", min: 0.01, max: Number(b.cash_in_hand) },
+            { name: "reference", label: "MoMo / cash reference (optional)", type: "text", maxlength: 60 },
+            { name: "note", label: "Note (optional)", type: "text", maxlength: 200 }] });
+          if (!vals) return;
+          const r = await App.call("/rider/wallet/cash-remittance", { method: "POST", body: {
+            amount: Number(vals.amount), reference: vals.reference || null, note: vals.note || null } });
+          if (r) { UI.toast("Cash hand-in recorded — our team will confirm it arrived."); paint(); }
+        });
         const po = el.querySelector("#wd-payout"); if (po) po.addEventListener("click", () => payoutSetup(prefix, el, paint));
         el.querySelectorAll("[data-wd-cancel]").forEach((b) => b.addEventListener("click", async () => {
           if (!await Dash.confirmBox("Cancel this withdrawal? The money goes back to your wallet.")) return;

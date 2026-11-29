@@ -942,9 +942,13 @@ def report_xlsx(db: Session, kind: str, days: int = 30, group: str = "day") -> b
 
 # ------------------------------------------------------------------ cash remittances (manual COD settlement)
 def record_cash_remittance(db: Session, rider: DeliveryRider, amount: Decimal, reference: str,
-                           admin_id, note: str | None = None) -> CashRemittance:
-    """The admin received cash / MoMo from a rider outside Paystack. Settles the rider's
-    COD ledger entries through the normal commission logic and records the remittance."""
+                           admin_id, note: str | None = None, method: str = "MANUAL") -> CashRemittance:
+    """Cash a rider handed over outside Paystack (physical MoMo / cash drop-off).
+
+    Recording one settles the rider's COD_CASH_COLLECTED ledger entries through the same
+    commission logic as a Paystack remittance - the only difference is no online payment.
+    `method` is MANUAL when an admin records it on the rider's behalf, SELF when the rider
+    declares the hand-in themselves."""
     from app.services import payout_service as ps, wallet_service as ws2
     amount = q(amount)
     if amount <= 0:
@@ -960,14 +964,19 @@ def record_cash_remittance(db: Session, rider: DeliveryRider, amount: Decimal, r
         raise api_error(409, "too_much", f"{rider.user.profile.full_name} only owes {cedis(cash)} in unremitted COD cash.")
     # apply the normal COD settlement: COD_REMITTANCE + commission split, exactly like a Paystack remittance
     total, _net = ws2.process_cod_remittance(db, rider.id, amount, reference)
-    rem = CashRemittance(rider_id=rider.id, amount=total or amount, reference=reference[:60], method="MANUAL",
+    rem = CashRemittance(rider_id=rider.id, amount=total or amount, reference=reference[:60], method=method,
                          note=(note or "")[:200] or None, recorded_by=admin_id)
     db.add(rem)
     db.flush()
     audit_service.record(db, "cash_remittance_recorded", admin_id,
                          detail=f"rider={rider.id} amount={total or amount} ref={reference[:40]}")
     if rider.user_id:
-        ns.notify(db, rider.user_id, "cash_remittance", "Cash remittance recorded",
-                  f"We recorded your remittance of {cedis(total or amount)} (ref {reference[:30]}). "
-                  "Your COD balance has been updated.", "/rider/dashboard.html#wallet")
+        if method == "SELF":
+            body = (f"You recorded handing in {cedis(total or amount)} (ref {reference[:30]}). "
+                    "Our team will confirm it arrived; your COD balance is updated.")
+        else:
+            body = (f"We recorded your remittance of {cedis(total or amount)} (ref {reference[:30]}). "
+                    "Your COD balance has been updated.")
+        ns.notify(db, rider.user_id, "cash_remittance", "Cash remittance recorded", body,
+                  "/rider/dashboard.html#wallet")
     return rem

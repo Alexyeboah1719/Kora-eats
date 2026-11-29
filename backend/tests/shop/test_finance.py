@@ -9,7 +9,7 @@ from sqlalchemy import func, select
 
 from app.core.config import get_settings
 from app.core.timeutil import utcnow
-from app.models.finance import PaystackSettlement, RefundRequest, RefundRoute, RefundStatus, SettlementTransaction
+from app.models.finance import CashRemittance, PaystackSettlement, RefundRequest, RefundRoute, RefundStatus, SettlementTransaction
 from app.models.orders import Order, OrderStatus as S
 from app.models.payments import Payment, PaymentStatus
 from app.models.user import UserRole
@@ -283,6 +283,66 @@ def test_cod_delivery_cash_is_platform_reclaimable(shopper, world, vendor_user, 
     # the list view carries the same breakdown per rider
     cash = admin.get("/api/admin/finance/debts").json()["rider_cash"]
     assert cash and cash[0]["to_remit"] == pytest.approx(91.0) and cash[0]["food_collected"] == pytest.approx(90.0)
+
+
+def test_rider_records_their_own_cod_remittance(shopper, world, vendor_user, login, make_rider, admin, db, manual):
+    """COD cash is recorded automatically: the rider declares the hand-in themselves,
+    it settles the ledger (kept separate from Paystack money), and the admin never
+    has to type it in."""
+    vendor = login(vendor_user)
+    rider_user, rider = make_rider()
+    login(rider_user).post("/api/rider/location", json={"lat": 5.5575, "lng": -0.1825})
+    shopper.post("/api/cart/items", json={"menu_item_id": world.spicy.id, "quantity": 2})
+    o = shopper.post("/api/orders", json={"payment_mode": "COD", "address_id": shopper.address_id}).json()
+    for st in ("CONFIRMED", "PREPARING", "READY_FOR_PICKUP"):
+        assert vendor.post(f"/api/vendor/orders/{o['id']}/status", json={"status": st}).status_code == 200
+    rc = login(rider_user)
+    r = rc.post(f"/api/rider/deliveries/{o['id']}/accept")
+    assert r.status_code in (200, 409)                      # auto-dispatch may have assigned it already
+    for step in ("pickup", "out-for-delivery", "arrived", "delivered"):
+        assert rc.post(f"/api/rider/deliveries/{o['id']}/{step}").status_code == 200, step
+
+    # the wallet already knows the rider holds GH₵91 of platform cash (95 collected - 4 keep)
+    w = rc.get("/api/rider/wallet").json()
+    assert w["balance"]["cash_in_hand"] == pytest.approx(91.0)
+    assert w["balance"]["total"] == pytest.approx(-91.0)
+
+    # the rider declares the hand-in - no admin involved
+    r = rc.post("/api/rider/wallet/cash-remittance", json={"amount": 91.0, "reference": "MM-TXN-001"})
+    assert r.status_code == 201, r.text
+    rem = db.scalar(select(CashRemittance).where(CashRemittance.reference == "MM-TXN-001"))
+    assert rem is not None and rem.method == "SELF" and rem.amount == D("91.00")
+
+    # ledger settled: nothing left in hand, nothing owed either way
+    w = rc.get("/api/rider/wallet").json()
+    assert w["balance"]["cash_in_hand"] == pytest.approx(0.0)
+    assert w["balance"]["total"] == pytest.approx(0.0)
+    desk = admin.get(f"/api/admin/finance/rider-cash/{rider.id}").json()
+    assert desk["totals"]["outstanding"] == pytest.approx(0.0)
+
+    # can't hand in more than is owed, and vendors have no such endpoint
+    assert rc.post("/api/rider/wallet/cash-remittance", json={"amount": 5.0, "reference": "MM-TXN-002"}).status_code == 409
+    assert vendor.post("/api/vendor/wallet/cash-remittance", json={"amount": 1.0}).status_code in (404, 405)
+    # it is cash, not Paystack: no settlement was recorded for it
+    assert db.scalar(select(func.count(PaystackSettlement.id))) == 0
+
+    # a second COD order: the admin endpoint still works for exceptional cases
+    # (e.g. the rider can't reach the app), but is no longer required
+    shopper.post("/api/cart/items", json={"menu_item_id": world.spicy.id, "quantity": 2})
+    o2 = shopper.post("/api/orders", json={"payment_mode": "COD", "address_id": shopper.address_id}).json()
+    for st in ("CONFIRMED", "PREPARING", "READY_FOR_PICKUP"):
+        assert vendor.post(f"/api/vendor/orders/{o2['id']}/status", json={"status": st}).status_code == 200
+    r = rc.post(f"/api/rider/deliveries/{o2['id']}/accept")
+    assert r.status_code in (200, 409)
+    for step in ("pickup", "out-for-delivery", "arrived", "delivered"):
+        assert rc.post(f"/api/rider/deliveries/{o2['id']}/{step}").status_code == 200, step
+    r = admin.post("/api/admin/finance/cash-remittances",
+                   json={"rider_id": rider.id, "amount": 91.0, "reference": "MM-TXN-003"})
+    assert r.status_code == 201, r.text
+    rem2 = db.scalar(select(CashRemittance).where(CashRemittance.reference == "MM-TXN-003"))
+    assert rem2.method == "MANUAL"
+    desk = admin.get(f"/api/admin/finance/rider-cash/{rider.id}").json()
+    assert desk["totals"]["outstanding"] == pytest.approx(0.0)
 
 
 # ---------------------------------------------------------------- refunds

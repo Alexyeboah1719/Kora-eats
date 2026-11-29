@@ -31,6 +31,12 @@ class WithdrawIn(BaseModel):
     amount: Decimal = Field(gt=0, le=1_000_000, decimal_places=2)
 
 
+class CashRemitIn(BaseModel):
+    amount: Decimal = Field(gt=0, le=1_000_000, decimal_places=2)
+    reference: str | None = Field(default=None, max_length=60)
+    note: str | None = Field(default=None, max_length=200)
+
+
 def vendor_wallet(v: Vendor = Depends(require_vendor), db: Session = Depends(get_db)) -> WalletAccount:
     return ws.vendor_account(db, v.id)
 
@@ -39,7 +45,7 @@ def rider_wallet(r: DeliveryRider = Depends(require_rider), db: Session = Depend
     return ws.rider_account(db, r.id)
 
 
-def build(prefix: str, tag: str, account_dep, owner: str) -> APIRouter:
+def build(prefix: str, tag: str, account_dep, owner: str, cash_remit: bool = False) -> APIRouter:
     r = APIRouter(prefix=prefix, tags=[tag])
 
     @r.get("/wallet")
@@ -105,8 +111,36 @@ def build(prefix: str, tag: str, account_dep, owner: str) -> APIRouter:
         db.commit()
         return ps.withdrawal_out(w)
 
+    if cash_remit:
+        @r.post("/wallet/cash-remittance", status_code=201,
+                dependencies=[Depends(rate_limit("cash_remit", 10, 300))])
+        def remit_cash(data: CashRemitIn, a: WalletAccount = Depends(account_dep), db: Session = Depends(get_db)):
+            """Rider declares they handed COD cash to KORA EATS. Recorded automatically —
+            cash stays separate from Paystack money and the admin doesn't have to enter it."""
+            import secrets
+            from app.core.money import cedis
+            from app.core.timeutil import utcnow
+            from app.models.riders import DeliveryRider
+            from app.models.user import User, UserRole
+            from app.services import finance_service as fs, notification_service as ns
+            rider = db.get(DeliveryRider, a.rider_id)
+            if rider is None:
+                raise api_error(404, "not_found", "Rider profile not found.")
+            reference = (data.reference or "").strip() or f"R{rider.id}-{utcnow():%Y%m%d}-{secrets.token_hex(3).upper()}"
+            rem = fs.record_cash_remittance(db, rider, data.amount, reference, rider.user_id,
+                                            data.note, method="SELF")
+            db.commit()
+            name = rider.user.profile.full_name if rider.user and rider.user.profile else "A rider"
+            for admin_id in db.scalars(select(User.id).where(User.role == UserRole.ADMIN, User.is_active.is_(True))).all():
+                ns.notify(db, admin_id, "cash_remittance", "Rider handed in cash",
+                          f"{name} recorded handing in {cedis(rem.amount)} (ref {rem.reference}). "
+                          "Confirm it actually arrived.", "/admin/dashboard.html#finance")
+            db.commit()
+            return {"id": rem.id, "amount": float(rem.amount), "reference": rem.reference,
+                    "created_at": rem.created_at.isoformat()}
+
     return r
 
 
 vendor_router = build("/vendor", "vendor-wallet", vendor_wallet, "vendor")
-rider_router = build("/rider", "rider-wallet", rider_wallet, "rider")
+rider_router = build("/rider", "rider-wallet", rider_wallet, "rider", cash_remit=True)
