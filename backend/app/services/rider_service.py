@@ -115,10 +115,10 @@ def deliver(db, rider, order_id, background):
     o, d = _my_delivery(db, rider, order_id)
     if d.arrived_at is None:
         d.arrived_at = utcnow()
-    order_service.change_status(db, o, S.DELIVERED, "rider", rider.user_id, None, background)
-    d.delivered_at = utcnow()
     if o.payment_mode == "COD":
         o.cod_collected_at = utcnow()          # the rider confirms they collected the cash
+    order_service.change_status(db, o, S.DELIVERED, "rider", rider.user_id, None, background)
+    d.delivered_at = utcnow()
     db.commit()
     return rider_view(db, o, d)
 

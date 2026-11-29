@@ -259,14 +259,23 @@ def verify_payment(db: Session, payment_id: int, background=None, user: User | N
 
 # ------------------------------------------------------------------ admin
 def admin_list(db: Session) -> list[dict]:
-    rows = db.execute(select(CustomerDebt, User.email).join(User, User.id == CustomerDebt.customer_id)
+    """Every customer debt (oldest first excluded: newest first) with who owes it and every repayment."""
+    rows = db.execute(select(CustomerDebt, User).join(User, User.id == CustomerDebt.customer_id)
                       .where(CustomerDebt.kind != "CREDIT").order_by(CustomerDebt.id.desc()).limit(300)).all()
+    pay_ids = {r.payment_id for d, _u in rows for r in d.repayments if r.payment_id}
+    refs = {p.id: p.reference for p in db.scalars(select(Payment).where(Payment.id.in_(pay_ids)))} if pay_ids else {}
     out = []
-    for d, email in rows:
-        out.append({"id": d.id, "customer_id": str(d.customer_id), "email": email, "order_id": d.order_id, "order_code": d.order_code,
+    for d, u in rows:
+        prof = u.profile
+        out.append({"id": d.id, "customer_id": str(d.customer_id), "email": u.email,
+                    "name": prof.full_name if prof else None, "phone": prof.phone if prof else None,
+                    "order_id": d.order_id, "order_code": d.order_code,
                     "kind": d.kind, "reason": d.reason, "amount": float(d.amount), "food_amount": float(d.food_amount),
                     "delivery_amount": float(d.delivery_amount), "outstanding": float(outstanding_of(d)),
-                    "note": d.note, "created_at": d.created_at.isoformat()})
+                    "note": d.note, "created_at": d.created_at.isoformat(),
+                    "repayments": [{"id": r.id, "amount": float(r.applied - r.reversed), "applied": float(r.applied),
+                                    "reversed": float(r.reversed), "reference": refs.get(r.payment_id),
+                                    "created_at": r.created_at.isoformat()} for r in d.repayments]})
     return out
 
 

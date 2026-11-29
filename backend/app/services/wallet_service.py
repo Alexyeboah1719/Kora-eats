@@ -694,7 +694,8 @@ def post_order(db: Session, order: Order) -> bool:
     # the commission they owe KORA EATS, which their future earnings repay automatically.
     if is_cod and order.fulfillment_type == FulfillmentType.PICKUP:
         _ledger(db, v.id, order, LedgerKind.COD_CASH_COLLECTED, -order.total, now,
-                f"{code}: COD cash collected GH₵{order.total} — commission owed to KORA EATS")
+                f"{code}: COD cash collected GH₵{order.total} — commission owed to KORA EATS",
+                {"vendor_rate": str(vendor_pct), "order": code})
 
     # --- rider
     if delivery is not None:
@@ -703,9 +704,11 @@ def post_order(db: Session, order: Order) -> bool:
             # The rider physically holds the whole order total in cash. The DELIVERY_PAY entry is what they
             # keep; COD_CASH_COLLECTED is what they owe back (everything except their share).
             _ledger(db, r.id, order, LedgerKind.COD_CASH_COLLECTED, -order.total, now,
-                    f"{code}: COD cash collected GH₵{order.total}")
+                    f"{code}: COD cash collected GH₵{order.total}",
+                    {"rider_rate": str(100 - rider_keep), "order": code})
             if e.rider_net > 0:
-                _ledger(db, r.id, order, LedgerKind.DELIVERY_PAY, e.rider_net, hold, f"{code}: delivery share ({rider_keep}%)")
+                _ledger(db, r.id, order, LedgerKind.DELIVERY_PAY, e.rider_net, hold, f"{code}: delivery share ({rider_keep}%)",
+                        {"rider_rate": str(100 - rider_keep), "order": code})
         else:
             _ledger(db, r.id, order, LedgerKind.DELIVERY_PAY, order.delivery_fee, hold, f"{code}: delivery fee")
             _ledger(db, r.id, order, LedgerKind.DELIVERY_COMMISSION, -e.rider_commission, hold,
@@ -714,15 +717,43 @@ def post_order(db: Session, order: Order) -> bool:
     # --- platform: its cut, funded from the Paystack balance (online) or from the rider's remittance (COD)
     p = platform_account(db)
     if e.vendor_commission > 0:
-        _ledger(db, p.id, order, LedgerKind.ORDER_COMMISSION, e.vendor_commission, hold, f"{code}: vendor commission")
+        _ledger(db, p.id, order, LedgerKind.ORDER_COMMISSION, e.vendor_commission, hold, f"{code}: vendor commission",
+                {"vendor_rate": str(vendor_pct), "order": code})
     if e.rider_commission > 0:
-        _ledger(db, p.id, order, LedgerKind.DELIVERY_COMMISSION, e.rider_commission, hold, f"{code}: rider deduction")
+        _ledger(db, p.id, order, LedgerKind.DELIVERY_COMMISSION, e.rider_commission, hold, f"{code}: rider deduction",
+                {"rider_rate": str(100 - rider_keep), "order": code})
     if e.platform_discount > 0:
         _ledger(db, p.id, order, LedgerKind.PLATFORM_DISCOUNT, -e.platform_discount, hold, f"{code}: platform-funded coupon")
 
     order.earnings_posted_at = now
+    if is_cod and order.cod_collected_at is not None:
+        _record_cash_payment(db, order)
     _notify_earnings(db, order, delivery, e)
     return True
+
+
+def _record_cash_payment(db: Session, order: Order) -> None:
+    """A completed COD order the customer actually paid in cash: record it as a Payment so
+    the admin's books show the cash changed hands. The provider tells the finance layer
+    how much of it KORA EATS can actually reclaim:
+
+    - DELIVERY (the rider collected): provider='cash'. The rider owes back everything
+      except their delivery share, so it counts as cash in circulation that a recorded
+      settlement or cash remittance can cover.
+    - PICKUP (the vendor collected): provider='vendor_cash'. The vendor keeps the food
+      money and only owes the commission (already a ledger debt) - KORA EATS never sees
+      this cash, so it is an accounting record ONLY: it is not settleable and never
+      counts toward the Admin Payout Wallet's available funds.
+    """
+    from app.models.payments import Payment, PaymentPurpose, PaymentStatus
+    existing = db.scalar(select(Payment.id).where(Payment.idempotency_key == f"cod-cash:{order.id}"))
+    if existing is not None:
+        return
+    provider = "cash" if order.fulfillment_type != FulfillmentType.PICKUP else "vendor_cash"
+    db.add(Payment(order_id=order.id, customer_id=order.customer_id, purpose=PaymentPurpose.ORDER,
+                   provider=provider, reference="KCC-" + order.code + "-" + str(order.id),
+                   idempotency_key=f"cod-cash:{order.id}", amount=order.total, currency="GHS",
+                   method="CASH", status=PaymentStatus.SUCCESS, verified_at=order.cod_collected_at))
 
 
 def _notify_earnings(db: Session, order: Order, delivery, e: Economics) -> None:

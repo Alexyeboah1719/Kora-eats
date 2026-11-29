@@ -1,7 +1,8 @@
 (async () => {
   if (!(await App.mountShell({ active: "profile", requireLogin: true }))) return;
   const root = document.getElementById("page");
-  root.innerHTML = `<h1 class="h4">Payments</h1><div id="debt-slot"></div><h2 class="h6 mt-4">Payment history</h2><div id="list">${App.skeletons(2)}</div>`;
+  root.innerHTML = `<h1 class="h4">Payments</h1><div id="debt-slot"></div><h2 class="h6 mt-4">Payment history</h2><div id="list">${App.skeletons(2)}</div>
+    <h2 class="h6 mt-4">Refund requests</h2><div id="refunds">${App.skeletons(1)}</div>`;
 
   // Came back from paying a balance: ask the server to confirm with the provider, then show the result.
   const params = new URLSearchParams(location.search);
@@ -52,4 +53,5 @@
     <div class="d-flex justify-content-between"><strong>${App.esc(p.order_code || "Balance payment")}</strong><span class="status-pill ${cls[p.status]}">${p.status}</span></div>
     <div class="meta">${App.fmtDate(p.created_at)} &middot; ${p.method.replace("_", " ")}</div><div class="price">${App.money(p.amount)}</div></a>`).join("")
     : App.empty("bi-credit-card", "No payments yet", "Your payments will appear here.");
+  Refunds.listInto(document.getElementById("refunds"));
 })();

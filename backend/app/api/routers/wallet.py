@@ -4,17 +4,18 @@ from typing import Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.api.routers.payments import KEY_RE
 from app.api.routers.rider import require_rider
 from app.api.routers.vendor import require_vendor
 from app.core.errors import api_error
+from app.core.rate_limit import rate_limit
 from app.db.session import get_db
 from app.models.catalog import Vendor
 from app.models.riders import DeliveryRider
-from app.models.wallet import WalletAccount, Withdrawal
+from app.models.wallet import WalletAccount, Withdrawal, WithdrawalStatus as W
 from app.services import payout_service as ps, wallet_service as ws
 from app.services.payment_providers import MOMO_PROVIDERS, ProviderError, get_provider
 
@@ -48,7 +49,11 @@ def build(prefix: str, tag: str, account_dep, owner: str) -> APIRouter:
         b = ws.balances(db, a.id)
         rates = {"commission_percent": float(vp)} if owner == "vendor" else {"deduction_percent": float(100 - keep)}
         recent = db.scalars(select(Withdrawal).where(Withdrawal.account_id == a.id).order_by(Withdrawal.id.desc()).limit(5)).all()
+        total_withdrawn = Decimal(db.scalar(select(func.coalesce(func.sum(Withdrawal.amount), 0))
+                                             .where(Withdrawal.account_id == a.id, Withdrawal.status == W.SUCCESS,
+                                                    Withdrawal.deleted_at.is_(None))) or 0)
         return {"owner": owner, "balance": {k: float(v) for k, v in b.items()}, "rates": rates, "payout_account": ps.payout_out(ps.active_payout(db, a.id)),
+                "total_withdrawn": float(total_withdrawn), "owed_to_platform": float(max(Decimal("0"), -b["total"])),
                 "eligibility": ps.eligibility(db, a), "recent_withdrawals": [ps.withdrawal_out(w) for w in recent],
                 "explain": ("You keep your food sales minus a {:.0f}% KORA EATS commission and any discount you chose to fund.".format(vp) if owner == "vendor" else
                             "You keep the delivery fee minus a {:.0f}% KORA EATS deduction.".format(100 - keep))}
@@ -73,14 +78,25 @@ def build(prefix: str, tag: str, account_dep, owner: str) -> APIRouter:
             banks = []
         return {"mobile_money": [{"code": k, "name": v} for k, v in MOMO_PROVIDERS.items()], "banks": banks}
 
-    @r.put("/wallet/payout-account")
+    @r.put("/wallet/payout-account", dependencies=[Depends(rate_limit("payout_account", 10, 300))])
     def payout_account(data: PayoutAccountIn, a: WalletAccount = Depends(account_dep), db: Session = Depends(get_db)):
         """Where your money is sent. Changing it pauses withdrawals for a short safety period."""
         p = ps.set_payout_account(db, a, kind=data.type, provider_code=data.provider_code, account_number=data.account_number, account_name=data.account_name)
         db.commit()
         return ps.payout_out(p)
 
-    @r.post("/wallet/withdrawals", status_code=201)
+    @r.post("/wallet/withdrawals/{withdrawal_id}/cancel")
+    def cancel_withdrawal(withdrawal_id: int, a: WalletAccount = Depends(account_dep), db: Session = Depends(get_db)):
+        """Cancel a request that is still waiting for admin review (money returns to the wallet)."""
+        w = db.scalar(select(Withdrawal).where(Withdrawal.id == withdrawal_id, Withdrawal.account_id == a.id))
+        if w is None:
+            raise api_error(404, "not_found", "Withdrawal not found.")
+        _, user_id, _ = ps.owner_of(db, a)
+        w = ps.cancel(db, w, user_id)
+        db.commit()
+        return ps.withdrawal_out(w)
+
+    @r.post("/wallet/withdrawals", status_code=201, dependencies=[Depends(rate_limit("wd_request", 10, 300))])
     def withdraw(data: WithdrawIn, background: BackgroundTasks, a: WalletAccount = Depends(account_dep), db: Session = Depends(get_db),
                  idempotency_key: str | None = Header(None, alias="Idempotency-Key")):
         if not idempotency_key or not KEY_RE.match(idempotency_key):

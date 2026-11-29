@@ -20,6 +20,7 @@
         <div class="d-flex gap-2 mt-2"><button class="btn btn-dark" id="pay">Pay ${App.money(o.total)}</button><button class="btn btn-outline-dark" id="cancel">Cancel order</button></div></div>` : ""}
       ${o.status === "CANCELLED" ? `<div class="alert alert-danger">This order was cancelled${o.cancelled_reason ? ": " + App.esc(o.cancelled_reason) : "."}${o.refund_required ? " Your payment will be refunded; contact support if it hasn't arrived in 2 business days." : ""}</div>` : ""}
       ${refundHtml(o)}
+      ${moneyBackHtml(o)}
       ${pickup && o.pickup_code && ["PAID", "CONFIRMED", "PREPARING", "READY_FOR_PICKUP"].includes(o.status) ? `<div class="panel mb-3" style="border:2px solid var(--ok)">
         <div class="d-flex justify-content-between flex-wrap gap-2"><div><div class="meta">Your pickup code</div><div class="pickup-code" aria-label="Pickup code ${App.esc(o.pickup_code.split("").join(" "))}">${App.esc(o.pickup_code)}</div></div><div id="qr-slot"><img src="/api/orders/${o.id}/pickup-qr.svg" width="112" height="112" alt="QR code for your pickup code" onerror="this.remove()"></div></div>
         <div class="mt-2"><strong>${o.status === "READY_FOR_PICKUP" ? "Your order is ready!" : "We'll notify you when it's ready."}</strong> Show this code to ${App.esc(o.vendor.name)} when you collect.</div>
@@ -44,8 +45,20 @@
       if (await App.call(`/orders/${o.id}/refund-request`, { method: "POST", body: {} })) { UI.toast("Refund requested — our team will review it."); load(); }
       else e.currentTarget.disabled = false;
     });
+    document.getElementById("req-money-back")?.addEventListener("click", () => Refunds.openForOrder(o));
     if (live && (typeof MapKit !== "undefined" ? MapKit : undefined) && MapKit.ready()) { liveMap = MapKit.live(document.getElementById("map-slot")); refreshTracking(true); } else liveMap = null;
     renderReview();
+  }
+
+  function moneyBackHtml(o) {
+    // The general refund desk (full/partial, cash or online). The narrow "food wasn't
+    // delivered" refund above is a separate, faster path for returned orders.
+    if (!["DELIVERED", "COLLECTED", "CANCELLED", "RETURNED_TO_VENDOR", "RETURN_DECLINED"].includes(o.status)) return "";
+    if (o.payment_mode === "COD") return `<div class="panel mb-3"><strong>Something wrong with this order?</strong>
+      <div class="meta mt-1">Cash orders can't be refunded — you paid the restaurant or rider directly. If your order never arrived, it is added to your account balance instead; contact support with any other issue.</div></div>`;
+    return `<div class="panel mb-3"><strong>Something wrong with this order?</strong>
+      <div class="meta mt-1">You can ask for a full or partial refund — our team reviews each request. It goes back to the payment method you used.</div>
+      <button class="btn btn-dark btn-sm mt-2" id="req-money-back">Request a refund</button></div>`;
   }
 
   function refundHtml(o) {
@@ -55,7 +68,7 @@
     if (o.refund_status === "APPROVED") return `<div class="panel mb-3"><strong>Refund approved</strong><div class="meta mt-1">${amt} is being sent back to your original payment method — it can take 1–5 business days to reflect.</div></div>`;
     if (o.refund_status === "DECLINED") return `<div class="panel mb-3"><strong>Refund request declined</strong><div class="meta mt-1">${o.refund_review_note ? App.esc(o.refund_review_note) + " " : ""}Contact support if you have questions.</div></div>`;
     return `<div class="panel mb-3"><strong>Order wasn't delivered</strong>
-      <div class="meta mt-1">You can request a refund of <strong>${amt}</strong> (80% of the food cost). The ${App.money(o.delivery_fee)} delivery fee isn't refunded because the rider made the trip, and the restaurant was paid for the food. Our team reviews each request before it's processed.</div>
+      <div class="meta mt-1">You can request a refund of <strong>${amt}</strong> of the food cost. The ${App.money(o.delivery_fee)} delivery fee isn't refunded because the rider made the trip, and the restaurant was paid for the food. Our team reviews each request before it's processed.</div>
       <button class="btn btn-dark btn-sm mt-2" id="req-refund">Request refund</button></div>`;
   }
 

@@ -193,6 +193,8 @@ def _settle_success(db: Session, order: Order, p: Payment, result, background) -
         logger.critical("PAYMENT AMOUNT MISMATCH ref=%s expected=%s got=%s", p.reference, p.amount, result.amount)
         return
     p.status, p.verified_at = PaymentStatus.SUCCESS, utcnow()
+    if result.channel:
+        p.channel = result.channel[:30]
     audit_service.record(db, "payment_verified", order.customer_id, detail=f"order={order.code} ref={p.reference}")
     if p.debt_amount and p.debt_amount > 0:
         from app.services import debt_service
@@ -220,6 +222,11 @@ def handle_webhook(db: Session, provider_name: str, headers: dict[str, str], bod
     if event.startswith("transfer."):                # a payout changed state: handled by the payout service (which asks Paystack, never trusts the body)
         from app.services import payout_service
         payout_service.handle_transfer_webhook(db, reference, background)
+        db.commit()
+        return
+    if event.startswith("refund."):                  # a refund changed state: re-verify every open refund with Paystack
+        from app.services import refund_service
+        refund_service.handle_refund_webhook(db, background)
         db.commit()
         return
     p = db.scalar(select(Payment).where(Payment.reference == reference)) if reference else None

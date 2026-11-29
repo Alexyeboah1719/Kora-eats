@@ -10,9 +10,10 @@ Settlement always pays the vendor (food, less commission and any discount the ve
 (their share of the delivery fee): KORA EATS fronts the money because the customer didn't get the food.
   * COD, customer refused / not there : the customer OWES the full order total (food + delivery) to KORA EATS.
     Nothing was refunded (there was nothing to refund).
-  * Paid online, customer not there    : the customer REQUESTS a refund of 80% of the food cost and an admin
-    approves it before money moves (the delivery fee they already paid is kept — the rider made the trip,
-    and the vendor was paid for the food; KORA EATS keeps the 20%). No debt: they settled everything upfront.
+  * Paid online, customer not there    : the customer REQUESTS a refund of `no_show_refund_percent`% of the
+    food cost (default 50%, admin-adjustable) and an admin approves it before money moves (the delivery fee
+    they already paid is kept — the rider made the trip, and the vendor was paid for the food; KORA EATS
+    keeps the rest of the food cost). No debt: they settled everything upfront.
   * Vendor declined the return         : nobody is charged; KORA EATS carries the whole cost (platform loss).
 The food is NEVER put back on sale: it was prepared for one customer and comes back to the vendor as a loss."""
 import logging
@@ -22,6 +23,7 @@ from fastapi import BackgroundTasks
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.errors import api_error
 from app.core.money import cedis
 from app.core.timeutil import utcnow
@@ -119,7 +121,7 @@ def settle(db: Session, order: Order, background: BackgroundTasks | None = None)
                             food=order_food_amount(order), delivery=money(order.delivery_fee or 0))
     # FOOD_REFUND needs no action here: the customer already paid the delivery fee as part of their order
     # total, so it is simply kept — no debt is created (that would charge it twice). Nothing is refunded
-    # automatically: the customer must request it and an admin approves it (refund_amount = 80% of food).
+    # automatically: the customer must request it and an admin approves it (refund_amount = no_show_refund_percent% of food).
     if order.return_outcome in ("DEBT", "FOOD_REFUND"):
         debt_service.record_no_show(db, order, background)
     _notify_customer(db, order, "order_returned", "Your order came back",
@@ -133,8 +135,9 @@ def _customer_message(order: Order, vendor_payout, rider_payout) -> str:
                 f"delivery {cedis(order.delivery_fee)}). KORA EATS has already paid the restaurant and the rider, so this is owed to KORA EATS only. "
                 "It will be added to your next online payment; pay on delivery is paused until then.")
     if order.return_outcome == "FOOD_REFUND":
+        pct = get_settings().no_show_refund_percent
         return (f"Order {code} was not delivered because you weren't available. You can request a refund of {cedis(refund_amount(order))} "
-                f"(80% of the food cost) from this order — our team reviews each request. The {cedis(order.delivery_fee)} delivery fee isn't "
+                f"({pct:g}% of the food cost) from this order — our team reviews each request. The {cedis(order.delivery_fee)} delivery fee isn't "
                 "refunded because the rider made the trip.")
     return f"Order {code} was returned to {order.vendor.name} and could not be completed. Contact support if you have questions."
 
@@ -145,9 +148,10 @@ def order_food_amount(order: Order) -> Decimal:
 
 
 def refund_amount(order: Order) -> Decimal:
-    """What an approved prepaid refund pays back: 80% of the food cost. KORA EATS keeps 20% to cover its
-    costs; the delivery fee was already kept and paid to the rider, and the vendor was paid for the food."""
-    return money(order_food_amount(order) * Decimal("0.8"))
+    """What an approved prepaid no-show refund pays back: `no_show_refund_percent`% of the food cost
+    (admin-adjustable, default 50%). KORA EATS keeps the rest to cover the vendor and rider payouts it
+    absorbed; the delivery fee was already kept and paid to the rider, and the vendor was paid for the food."""
+    return money(order_food_amount(order) * Decimal(str(get_settings().no_show_refund_percent)) / Decimal("100"))
 
 
 def request_refund(db: Session, order: Order, background: BackgroundTasks | None = None) -> None:
@@ -161,7 +165,7 @@ def request_refund(db: Session, order: Order, background: BackgroundTasks | None
     amount = cedis(refund_amount(order))
     for admin_id in db.scalars(select(User.id).where(User.role == UserRole.ADMIN, User.is_active.is_(True))).all():
         ns.notify(db, admin_id, "refund_request", "Refund requested",
-                  f"Order {order.code}: the customer asked for a refund of {amount} (80% of the food cost). "
+                  f"Order {order.code}: the customer asked for a refund of {amount} ({get_settings().no_show_refund_percent:g}% of the food cost). "
                   "Review it in Admin → Orders.", f"/admin/dashboard.html#orders", background=background)
 
 

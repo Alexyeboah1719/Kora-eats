@@ -19,3 +19,5 @@ from app.models.admin import SupportTicket, SystemSetting, TicketStatus  # noqa:
 from app.models.wallet import (LedgerEntry, LedgerKind, PayoutAccount, PayoutAccountType, WalletAccount, WalletOwner, WalletPayment, Withdrawal,  # noqa: E402,F401
                                WithdrawalStatus)
 from app.models.debt import CustomerDebt, DebtRepayment  # noqa: E402,F401
+from app.models.finance import (CashRemittance, PaystackSettlement, RefundRequest, RefundReason, RefundRoute,  # noqa: E402,F401
+                                RefundStatus, SettlementStatus, SettlementTransaction)

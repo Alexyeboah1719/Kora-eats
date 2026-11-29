@@ -18,3 +18,4 @@ pywebpush==2.*
 gunicorn>=23
 segno>=1.6
 Pillow>=10
+openpyxl==3.1.5

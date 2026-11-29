@@ -14,7 +14,7 @@ from app.core.config import get_settings
 from app.core.timeutil import utcnow
 from app.db.session import SessionLocal, engine
 from app.models.orders import Order, OrderStatus as S
-from app.services import dispatch_service, notification_service, order_service, payment_service, review_service, return_service, tracking_service
+from app.services import dispatch_service, notification_service, order_service, payment_service, refund_service, review_service, return_service, tracking_service
 from app.services import payout_service
 from app.services.recommend import events as rec_events
 
@@ -85,7 +85,9 @@ def run_cycle(db: Session) -> dict:
                      ("payments_reconciled", reconcile_unpaid),
                      ("reminders", review_service.send_due_reminders), ("pruned", tracking_service.prune_old_tracking),
                      ("rec_events_pruned", rec_events.prune), ("withdrawals_reconciled", payout_service.reconcile_processing),
-                     ("food_refunds", return_service.refund_pending_orders), ("dispatch", dispatch_service.dispatch_cycle)):
+                     ("food_refunds", return_service.refund_pending_orders), ("refund_reconcile", refund_service.reconcile_open),
+                     ("dispatch", dispatch_service.dispatch_cycle),
+                     ("paystack_float", payout_service.float_check)):
         try:
             out[name] = fn(db)
         except Exception:

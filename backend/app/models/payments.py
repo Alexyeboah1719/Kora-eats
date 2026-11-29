@@ -37,6 +37,7 @@ class Payment(Base):
     amount: Mapped[Decimal] = mapped_column(Numeric(10, 2))
     currency: Mapped[str] = mapped_column(String(3), default="GHS")
     method: Mapped[str] = mapped_column(String(30), default="MOBILE_MONEY")
+    channel: Mapped[str | None] = mapped_column(String(30))               # the channel Paystack reports (mobile_money, card...)
     status: Mapped[PaymentStatus] = mapped_column(Enum(PaymentStatus, name="payment_status"), default=PaymentStatus.PENDING, index=True)
     checkout_url: Mapped[str | None] = mapped_column(String(500))
     failure_reason: Mapped[str | None] = mapped_column(String(200))

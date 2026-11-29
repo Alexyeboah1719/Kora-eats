@@ -254,3 +254,16 @@ def test_provider_reports_unconfigured_without_a_key(monkeypatch):
     monkeypatch.setattr(get_settings(), "paystack_secret_key", "")
     with pytest.raises(payment_providers.ProviderNotConfigured):
         PaystackProvider().verify(None, "KEP-x")
+
+
+def test_the_same_webhook_twice_is_harmless(shopper, place_order, ps, client, db):
+    """Paystack retries webhooks: a replayed charge.success must not double-pay or error."""
+    o = place_order(); ref = pay(shopper, o["id"]).json()["reference"]; ps.set(ref, "success")
+    body = event(ref)
+    assert post_hook(client, body, signed(body)).status_code == 200
+    assert post_hook(client, body, signed(body)).status_code == 200          # the retry
+    assert post_hook(client, body, signed(body)).status_code == 200
+    db.expire_all()
+    assert db.get(Order, o["id"]).status == S.PAID
+    assert len(db.scalars(select(Payment).where(Payment.order_id == o["id"],
+                                              Payment.status == PaymentStatus.SUCCESS)).all()) == 1

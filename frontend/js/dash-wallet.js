@@ -8,8 +8,9 @@
     WITHDRAWAL: "Withdrawal", WITHDRAWAL_FEE: "Withdrawal fee", WITHDRAWAL_REVERSAL: "Withdrawal returned",
     REFUND_REVERSAL: "Refund reversal", ADJUSTMENT: "Adjustment",
   };
-  const WD_LABEL = { PENDING_APPROVAL: "Checking", PROCESSING: "Sending", SUCCESS: "Paid out", FAILED: "Failed", REVERSED: "Returned", REJECTED: "Rejected" };
-  const wdClass = (s) => (s === "FAILED" || s === "REVERSED" || s === "REJECTED" ? "bad" : s === "PENDING_APPROVAL" ? "warn" : "");
+  const WD_LABEL = { PENDING_ADMIN_REVIEW: "With our team", PENDING_APPROVAL: "Checking", APPROVED: "Approved", PROCESSING: "Sending", SUCCESS: "Paid out",
+                     FAILED: "Failed", REVERSED: "Returned", REJECTED: "Declined", CANCELLED: "Cancelled" };
+  const wdClass = (s) => (s === "FAILED" || s === "REVERSED" || s === "REJECTED" ? "bad" : s === "PENDING_ADMIN_REVIEW" || s === "PENDING_APPROVAL" ? "warn" : "");
   const pretty = (s) => KIND_LABEL[s] || String(s || "").replace(/_/g, " ").toLowerCase();
 
   async function payoutSetup(prefix, el, paint) {
@@ -37,11 +38,15 @@
         if (!w) return;
         const b = w.balance, e = w.eligibility, pa = w.payout_account;
         const statCells = [
-          Dash.stat(App.money(b.available), "Available now"),
-          Dash.stat(App.money(b.pending), "Held (pending release)"),
-          Dash.stat(App.money(b.withdrawable), "Can withdraw"),
-          prefix === "/rider" ? Dash.stat(App.money(b.cash_in_hand), "COD cash to remit") : Dash.stat(App.money(b.total), "Lifetime balance"),
+          Dash.stat(App.money(b.lifetime_earnings ?? b.total), prefix === "/rider" ? "Total delivery earnings" : "Total earnings"),
+          Dash.stat(App.money(b.available), "Available balance"),
+          Dash.stat(App.money(b.pending), "Pending earnings"),
+          Dash.stat(App.money(b.commission_paid || 0), prefix === "/rider" ? "Rider commissions" : "Commission deductions"),
+          Dash.stat(App.money(w.total_withdrawn || 0), "Total withdrawals"),
+          prefix === "/rider" ? Dash.stat(App.money(b.cash_in_hand), "COD cash to remit") : Dash.stat(App.money(b.withdrawable), "Can withdraw"),
         ];
+        if ((w.owed_to_platform || 0) > 0)
+          statCells.push(Dash.stat(App.money(w.owed_to_platform), "Outstanding balance owed"));
         const reasons = e.reasons.length ? `<div class="alert alert-warning py-2 small mb-2">${e.reasons.map((r) => `<div><i class="bi bi-exclamation-triangle"></i> ${App.esc(r)}</div>`).join("")}</div>` : "";
         const infos = e.info.length ? `<ul class="meta mb-2 ps-3">${e.info.map((i) => `<li>${App.esc(i)}</li>`).join("")}</ul>` : "";
         const paHtml = pa
@@ -62,6 +67,7 @@
           <td class="text-end fw-semibold">${App.money(o.you_will_earn)}</td><td class="small meta">after ${App.esc(o.available_after || "completion")}</td></tr>`);
         el.innerHTML = `
           <div class="stat-grid">${statCells.join("")}</div>
+          ${(w.owed_to_platform || 0) > 0 ? `<div class="alert alert-warning py-2 small mb-2"><i class="bi bi-exclamation-triangle"></i> You owe KORA EATS <strong>${App.money(w.owed_to_platform)}</strong> — it's deducted automatically from your next earnings.</div>` : ""}
           <p class="meta mb-2">${App.esc(w.explain || "")}${w.rates ? ` &middot; ${w.rates.commission_percent !== undefined ? w.rates.commission_percent + "% commission" : w.rates.deduction_percent + "% deduction"}` : ""}</p>
           <div class="chart-box mb-3"><h2 class="h6">Payout account</h2>${paHtml}</div>
           <div class="chart-box mb-3"><h2 class="h6">Withdraw</h2>
@@ -71,8 +77,9 @@
               <button class="btn btn-dark btn-sm ms-auto" id="wd-go" ${e.can_withdraw ? "" : "disabled"}>Withdraw</button>
             </div></div>
           <div class="chart-box mb-3"><h2 class="h6">Withdrawal history</h2>
-            ${wds.length ? Dash.table(["Requested", "Amount", "Fee", "You receive", "Status", "Note"], wds.map((x) => `<tr><td class="small">${App.fmtDate(x.requested_at)}</td><td>${App.money(x.amount)}</td><td>${App.money(x.fee)}</td><td>${App.money(x.you_receive)}</td>
-              <td><span class="status-pill ${wdClass(x.status)}">${WD_LABEL[x.status] || x.status}</span>${x.failure_reason ? `<div class="meta small">${App.esc(x.failure_reason)}</div>` : ""}</td><td class="small">${App.esc(x.reference || "")}</td></tr>`))
+            ${wds.length ? Dash.table(["Requested", "Amount", "Fee", "You receive", "Status", "Note", ""], wds.map((x) => `<tr><td class="small">${App.fmtDate(x.requested_at)}</td><td>${App.money(x.amount)}</td><td>${App.money(x.fee)}</td><td>${App.money(x.you_receive)}</td>
+              <td><span class="status-pill ${wdClass(x.status)}">${WD_LABEL[x.status] || x.status}</span>${x.failure_reason ? `<div class="meta small">${App.esc(x.failure_reason)}</div>` : ""}</td><td class="small">${App.esc(x.reference || "")}${x.external_reference ? ` &middot; ${App.esc(x.external_reference)}` : ""}</td>
+              <td>${x.status === "PENDING_ADMIN_REVIEW" ? `<button class="btn btn-sm btn-outline-danger" data-wd-cancel="${x.id}">Cancel</button>` : ""}</td></tr>`))
             : App.empty("bi-wallet2", "No withdrawals yet", "")}</div>
           ${upRows.length ? `<div class="chart-box mb-3"><h2 class="h6">In progress — what you'll earn</h2>
             ${Dash.table(["Order", "Status", "You'll earn", ""], upRows)}</div>` : ""}
@@ -80,6 +87,11 @@
             ${groups.length ? Dash.table(["When", "Order", "Status", "Breakdown", "Net", "Note"], groups) : App.empty("bi-journal-text", "Nothing here yet", "Your sales, deliveries and payouts will appear here.")}</div>`;
 
         const po = el.querySelector("#wd-payout"); if (po) po.addEventListener("click", () => payoutSetup(prefix, el, paint));
+        el.querySelectorAll("[data-wd-cancel]").forEach((b) => b.addEventListener("click", async () => {
+          if (!await Dash.confirmBox("Cancel this withdrawal? The money goes back to your wallet.")) return;
+          const r = await App.call(`${prefix}/wallet/withdrawals/${b.dataset.wdCancel}/cancel`, { method: "POST", body: {} });
+          if (r) { UI.toast("Withdrawal cancelled."); paint(); }
+        }));
         const go = el.querySelector("#wd-go");
         if (go) go.addEventListener("click", async () => {
           const vals = await Dash.formModal({ title: "Withdraw to your payout account", submitLabel: "Withdraw", fields: [

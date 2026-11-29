@@ -74,6 +74,14 @@ class VerifyResult:
     status: str                     # "SUCCESS" | "FAILED" | "PENDING"
     amount: Decimal | None = None
     currency: str | None = None
+    channel: str | None = None      # the channel Paystack reports (mobile_money, card, ...)
+
+
+@dataclass
+class ProviderRefundStatus:
+    status: str                     # "SUCCESSFUL" | "PROCESSING" | "NEEDS_ATTENTION" | "FAILED"
+    refund_id: str | None = None
+    reason: str | None = None
 
 
 @dataclass
@@ -91,11 +99,19 @@ class PaymentProvider(Protocol):
         `amount` is in major units (cedis). Must be safe to call twice with the same reference."""
         ...
 
+    def verify_refund(self, db: Session, refund_id: str) -> ProviderRefundStatus:
+        """Ask the provider for the real status of a refund we initiated. Never trust webhook bodies."""
+        ...
+
     def create_checkout(self, db: Session, *, reference: str, amount: Decimal, currency: str, method: str,
                         customer_email: str, customer_name: str, phone: str, description: str,
                         return_url: str) -> CheckoutSession: ...
 
     def verify(self, db: Session, reference: str) -> VerifyResult: ...
+
+    def balance(self, db: Session) -> Decimal:
+        """The money that can be paid OUT right now (transfers and refunds draw from it), in major units."""
+        ...
 
     def authenticate_webhook(self, headers: dict[str, str], body: bytes) -> str | None:
         """Return the merchant reference the webhook refers to (None = valid but irrelevant event), or raise
@@ -150,7 +166,9 @@ class PaystackProvider:
         status = str(data.get("status", "")).lower()
         amount = Decimal(int(data["amount"])) / 100 if data.get("amount") is not None else None
         mapped = "SUCCESS" if status == "success" else "FAILED" if status in ("failed", "reversed") else "PENDING"
-        return VerifyResult(mapped, amount, (data.get("currency") or "").upper() or None)   # abandoned/pending/ongoing stay PENDING
+        channel = data.get("channel")
+        return VerifyResult(mapped, amount, (data.get("currency") or "").upper() or None,
+                            str(channel) if channel else None)   # abandoned/pending/ongoing stay PENDING
 
     def refund(self, db, *, reference, amount, currency, reason) -> RefundResult:
         """POST /refund: {"transaction": <reference>, "amount": <subunits, optional = full>}. 202 = accepted (refunds can take a few days)."""
@@ -164,6 +182,26 @@ class PaystackProvider:
         if status == "failed":
             return RefundResult("FAILED", data.get("id"), str(data.get("message") or "refund failed")[:200])
         return RefundResult("SUCCESS", data.get("id") or data.get("refund_code"))
+
+    def verify_refund(self, db, refund_id) -> ProviderRefundStatus:
+        """GET /refund/:id -> data.status: pending | processing | needs-attention | processed | failed."""
+        data = self._call("GET", f"/refund/{refund_id}")
+        status = str(data.get("status", "")).lower()
+        mapped = {"processed": "SUCCESSFUL", "failed": "FAILED", "needs-attention": "NEEDS_ATTENTION"}.get(status, "PROCESSING")
+        return ProviderRefundStatus(mapped, data.get("id") or refund_id,
+                                    str(data.get("message") or "")[:200] or None)
+
+    def balance(self, db) -> Decimal:
+        """GET /balance -> [{currency, balance}] in SUBUNITS (pesewas for GHS). 'balance' is the available
+        balance — what transfers and refunds can actually draw. Newer responses also carry
+        'available_balance'/'ledger_balance'; prefer the explicit field when present."""
+        data = self._call("GET", "/balance")
+        rows = data if isinstance(data, list) else [data]
+        for row in rows:
+            if str(row.get("currency", "")).upper() == "GHS":
+                sub = row.get("available_balance") if row.get("available_balance") is not None else row.get("balance")
+                return Decimal(int(sub)) / 100 if sub is not None else Decimal("0")
+        return Decimal("0")
 
     # ---------------------------------------------------------------- payouts (Paystack Transfers)
     def create_recipient(self, db, *, kind: str, name: str, account_number: str, provider_code: str) -> str:
@@ -245,8 +283,14 @@ class DevSimulatorProvider:
             return VerifyResult("FAILED")
         return VerifyResult(s.status, s.amount, s.currency)
 
+    def balance(self, db) -> Decimal:
+        return Decimal("1000000")                    # the simulator never runs out of money
+
     def refund(self, db, *, reference, amount, currency, reason) -> RefundResult:
         return RefundResult("SUCCESS", "RFD_DEV_" + reference[-10:])
+
+    def verify_refund(self, db, refund_id) -> ProviderRefundStatus:
+        return ProviderRefundStatus("SUCCESSFUL", refund_id)
 
     def authenticate_webhook(self, headers, body) -> str | None:
         raise ProviderError("The development simulator has no webhooks.")

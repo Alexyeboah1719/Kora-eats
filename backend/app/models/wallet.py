@@ -88,12 +88,15 @@ class PayoutAccount(Base):
 
 
 class WithdrawalStatus(str, enum.Enum):
-    PENDING_APPROVAL = "PENDING_APPROVAL"   # large: waiting for an admin
-    PROCESSING = "PROCESSING"               # sent to Paystack, waiting for the result
-    SUCCESS = "SUCCESS"
+    PENDING_ADMIN_REVIEW = "PENDING_ADMIN_REVIEW"   # manual payouts: waiting for an admin to review
+    APPROVED = "APPROVED"                           # manual payouts: admin approved, not yet sent
+    PROCESSING = "PROCESSING"               # being sent (Paystack transfer, or admin sending it by hand)
+    SUCCESS = "SUCCESS"                     # money confirmed sent
     FAILED = "FAILED"                       # money returned to the wallet
     REVERSED = "REVERSED"                   # sent, then bounced back: returned to the wallet
     REJECTED = "REJECTED"                   # an admin said no: returned to the wallet
+    CANCELLED = "CANCELLED"                 # the owner withdrew the request: returned to the wallet
+    PENDING_APPROVAL = "PENDING_APPROVAL"   # legacy transfers mode: large withdrawal waiting for an admin
 
 
 class Withdrawal(Base):
@@ -109,6 +112,13 @@ class Withdrawal(Base):
     idempotency_key: Mapped[str | None] = mapped_column(String(80), unique=True)
     transfer_code: Mapped[str | None] = mapped_column(String(40))
     failure_reason: Mapped[str | None] = mapped_column(String(300))
+    # Manual payouts (Starter Paystack accounts cannot use Transfers): the admin sends the
+    # money through the external bank / MoMo channel and records the evidence here.
+    external_reference: Mapped[str | None] = mapped_column(String(80))   # the MoMo/bank transaction reference
+    proof_url: Mapped[str | None] = mapped_column(String(500))           # receipt / confirmation screenshot
+    admin_note: Mapped[str | None] = mapped_column(String(300))
+    paid_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    balance_before: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))   # available balance when requested (admin review context)
     requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
     approved_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
     processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

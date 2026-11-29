@@ -1,22 +1,27 @@
 """Admin: the platform's revenue, what is owed to vendors and riders, and payout controls."""
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Query, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import require_roles
 from app.core.errors import api_error
+from app.core.rate_limit import rate_limit
 from app.core.timeutil import utcnow
+from app.core.uploads import private_dir, save_private_document
 from app.db.session import get_db
 from app.models.catalog import Vendor
 from app.models.orders import Order, OrderStatus as S
 from app.models.payments import Payment, PaymentPurpose, PaymentStatus
 from app.models.riders import DeliveryRider
 from app.models.user import User, UserRole
-from app.models.wallet import LedgerEntry, LedgerKind as K, WalletAccount, WalletOwner, Withdrawal, WithdrawalStatus as W
-from app.services import audit_service, payout_service as ps, wallet_service as ws
+from app.models.wallet import LedgerEntry, LedgerKind as K, PayoutAccount, WalletAccount, WalletOwner, Withdrawal, WithdrawalStatus as W
+from app.services import audit_service, finance_service as fs, payout_service as ps, wallet_service as ws
+from app.services.payment_providers import get_provider
 
 router = APIRouter(prefix="/admin/wallets", tags=["admin"], dependencies=[Depends(require_roles(UserRole.ADMIN))])
 Admin = Depends(require_roles(UserRole.ADMIN))
@@ -72,7 +77,15 @@ def overview(days: int = Query(30, ge=1, le=365), db: Session = Depends(get_db))
                                                         Order.status != S.REFUNDED)))
     recent = db.execute(select(Order.id, Order.code, func.sum(LedgerEntry.amount)).join(LedgerEntry, LedgerEntry.order_id == Order.id).where(LedgerEntry.account_id == p.id)
                         .group_by(Order.id, Order.code).order_by(Order.id.desc()).limit(20)).all()
+    try:
+        paystack_available = float(get_provider().balance(db))
+    except Exception:
+        paystack_available = None                                   # Paystack unreachable: show liabilities only
+    float_liab = ps.payout_liabilities(db)
     return {"days": days, "revenue": revenue, "owed": owed, "withdrawals": wd, "cash_with_riders": {"total": float(sum(h["cash_in_hand"] for h in holders)), "riders": holders},
+            "paystack_float": {"available_balance": paystack_available,
+                               **{k: float(v) for k, v in float_liab.items()},
+                               "shortfall": float(max(float_liab["required"] - Decimal(str(paystack_available or 0)), 0)) if paystack_available is not None else None},
             "reconciliation": {"ledger_balance": float(ledger_total), "paid_orders_in_progress": float(in_progress),
                                "debt_payments_received": float(debt_collected + order_debt),
                                "expected_paystack_balance": float(ledger_total + in_progress + debt_collected + order_debt),
@@ -80,37 +93,169 @@ def overview(days: int = Query(30, ge=1, le=365), db: Session = Depends(get_db))
             "recent_orders": [{"order_id": i, "code": c, "platform_net": float(n)} for i, c, n in recent]}
 
 
+def _owner_view(db: Session, acct: WalletAccount) -> dict:
+    """Who is being paid: name, role, phone, and what they still owe the platform."""
+    owner, user_id, _ = ps.owner_of(db, acct)
+    u = db.get(User, user_id) if user_id else None
+    if acct.owner_type == WalletOwner.VENDOR:
+        name, phone = (owner.name if owner else "?"), (owner.phone if owner else None)
+    else:
+        name = owner.user.profile.full_name if owner and owner.user and owner.user.profile else "?"
+        phone = owner.phone if owner else None
+    bal = ws.balances(db, acct.id)
+    owed = max(Decimal("0"), -bal["total"])
+    return {"name": name, "role": acct.owner_type.value, "phone": phone,
+            "email": u.email if u else None,
+            "balance_before": float(bal["available"]),
+            "owed_to_platform": float(owed), "cash_in_hand": float(bal["cash_in_hand"])}
+
+
 @router.get("/withdrawals")
-def withdrawals(status: str | None = None, db: Session = Depends(get_db)):
-    q_ = select(Withdrawal).order_by(Withdrawal.id.desc()).limit(100)
-    if status:
-        q_ = q_.where(Withdrawal.status == W(status)) if status in W.__members__ else q_
-    out = []
-    for w in db.scalars(q_):
-        acct = db.get(WalletAccount, w.account_id)
-        owner, _, _ = ps.owner_of(db, acct)
-        name = owner.name if acct.owner_type == WalletOwner.VENDOR else owner.user.profile.full_name
-        pa = db.get(__import__("app.models.wallet", fromlist=["PayoutAccount"]).PayoutAccount, w.payout_account_id)
-        out.append({**ps.withdrawal_out(w), "owner": name, "owner_type": acct.owner_type.value, "sends_to": f"{pa.provider_name or pa.provider_code} {ps.mask(pa.account_number)} ({pa.account_name})",
-                    "balance_after": float(ws.balances(db, acct.id)["total"])})
+def withdrawals(status: str | None = None, owner_type: str | None = None,
+               date_from: date | None = None, date_to: date | None = None,
+               min_amount: Decimal | None = Query(None, ge=0), max_amount: Decimal | None = Query(None, ge=0),
+               db: Session = Depends(get_db)):
+    """Every vendor/rider payout request, filterable - the Withdrawal Management desk."""
+    q_ = select(Withdrawal, WalletAccount).join(WalletAccount, WalletAccount.id == Withdrawal.account_id) \
+        .where(Withdrawal.deleted_at.is_(None)).order_by(Withdrawal.id.desc()).limit(300)
+    if status and status in W.__members__:
+        q_ = q_.where(Withdrawal.status == W(status))
+    if owner_type and owner_type.upper() in WalletOwner.__members__:
+        q_ = q_.where(WalletAccount.owner_type == WalletOwner(owner_type.upper()))
+    if date_from:
+        q_ = q_.where(Withdrawal.requested_at >= datetime.combine(date_from, time.min, tzinfo=utcnow().tzinfo))
+    if date_to:
+        q_ = q_.where(Withdrawal.requested_at < datetime.combine(date_to + timedelta(days=1), time.min, tzinfo=utcnow().tzinfo))
+    if min_amount is not None:
+        q_ = q_.where(Withdrawal.amount >= min_amount)
+    if max_amount is not None:
+        q_ = q_.where(Withdrawal.amount <= max_amount)
+    out, seen = [], {}
+    for w, acct in db.execute(q_):
+        if acct.id not in seen:
+            seen[acct.id] = _owner_view(db, acct)
+        ov = seen[acct.id]
+        pa = db.get(PayoutAccount, w.payout_account_id)
+        out.append({**ps.withdrawal_out(w),
+                    "request_id": w.id, "owner": ov["name"], "owner_type": ov["role"], "phone": ov["phone"],
+                    "balance_before": float(w.balance_before) if w.balance_before is not None else ov["balance_before"],
+                    "owed_to_platform": ov["owed_to_platform"], "cash_in_hand": ov["cash_in_hand"],
+                    "sends_to": f"{pa.provider_name or pa.provider_code} {ps.mask(pa.account_number)} ({pa.account_name})",
+                    "payout_provider": pa.provider_name or pa.provider_code,
+                    "payout_account_name": pa.account_name, "payout_account_masked": ps.mask(pa.account_number)})
     return out
+
+
+@router.get("/withdrawals/{withdrawal_id}")
+def withdrawal_detail(withdrawal_id: int, db: Session = Depends(get_db)):
+    """Full detail for one request - including the UNMASKED payout destination the admin pays into."""
+    w = db.get(Withdrawal, withdrawal_id)
+    if w is None:
+        raise api_error(404, "not_found", "Withdrawal not found.")
+    acct = db.get(WalletAccount, w.account_id)
+    ov = _owner_view(db, acct)
+    pa = db.get(PayoutAccount, w.payout_account_id)
+    out = {**ps.withdrawal_out(w), **ov,
+           "balance_before": float(w.balance_before) if w.balance_before is not None else ov["balance_before"],
+           "admin_note": w.admin_note,
+           "funds_available": float(fs.available_for_payouts(db, exclude_withdrawal_id=w.id)),
+           "payout": {"type": pa.type.value, "provider_code": pa.provider_code, "provider_name": pa.provider_name,
+                      "account_number": pa.account_number, "account_name": pa.account_name},
+           "approved_by": _user_name(db, w.approved_by), "paid_by": _user_name(db, w.paid_by)}
+    return out
+
+
+def _user_name(db: Session, user_id) -> str | None:
+    if user_id is None:
+        return None
+    u = db.get(User, user_id)
+    return u.profile.full_name if u and u.profile else (u.email if u else None)
+
+
+@router.post("/withdrawals/{withdrawal_id}/proof", dependencies=[Depends(rate_limit("wd_proof", 10, 300))])
+async def withdrawal_proof(withdrawal_id: int, file: UploadFile = File(...), admin: User = Admin,
+                           db: Session = Depends(get_db)):
+    """Attach the MoMo/bank receipt for a manual payout (private file, admins only)."""
+    w = db.get(Withdrawal, withdrawal_id)
+    if w is None:
+        raise api_error(404, "not_found", "Withdrawal not found.")
+    stored, _original = save_private_document(file)
+    w.proof_url = f"upload:{stored}"
+    audit_service.record(db, "withdrawal_proof_uploaded", admin.id, detail=f"{w.reference} {stored}")
+    db.commit()
+    return {"proof_url": w.proof_url}
+
+
+@router.get("/withdrawals/{withdrawal_id}/proof-file")
+def withdrawal_proof_file(withdrawal_id: int, db: Session = Depends(get_db)):
+    w = db.get(Withdrawal, withdrawal_id)
+    name = (w.proof_url or "")[7:] if w and (w.proof_url or "").startswith("upload:") else None
+    path = private_dir() / name if name else None
+    if path is None or not path.is_file():
+        raise api_error(404, "not_found", "No receipt uploaded.")
+    return FileResponse(path, filename=name)
 
 
 class RejectIn(BaseModel):
     reason: str = Field(min_length=3, max_length=300)
 
 
-@router.post("/withdrawals/{withdrawal_id}/approve")
+@router.post("/withdrawals/{withdrawal_id}/approve", dependencies=[Depends(rate_limit("wd_approve", 30, 60))])
 def approve(withdrawal_id: int, background: BackgroundTasks, admin: User = Admin, db: Session = Depends(get_db)):
     w = db.get(Withdrawal, withdrawal_id)
     if w is None:
         raise api_error(404, "not_found", "Withdrawal not found.")
-    w = ps.approve(db, w, admin.id, background)
+    if ps.manual_mode():
+        w = ps.review_approve(db, w, admin.id, background)      # manual: approved, admin still has to send the money
+    else:
+        w = ps.approve(db, w, admin.id, background)            # transfers: Paystack sends it
     db.commit()
     return ps.withdrawal_out(w)
 
 
-@router.post("/withdrawals/{withdrawal_id}/reject")
+class PaidIn(BaseModel):
+    external_reference: str = Field(min_length=3, max_length=80)
+    proof_url: str | None = Field(default=None, max_length=500)
+
+
+@router.post("/withdrawals/{withdrawal_id}/processing", dependencies=[Depends(rate_limit("wd_processing", 30, 60))])
+def processing(withdrawal_id: int, admin: User = Admin, db: Session = Depends(get_db)):
+    """Manual payouts: the admin has started sending the money."""
+    w = db.get(Withdrawal, withdrawal_id)
+    if w is None:
+        raise api_error(404, "not_found", "Withdrawal not found.")
+    w = ps.begin_processing(db, w, admin.id)
+    db.commit()
+    return ps.withdrawal_out(w)
+
+
+@router.post("/withdrawals/{withdrawal_id}/paid", dependencies=[Depends(rate_limit("wd_paid", 30, 60))])
+def paid(withdrawal_id: int, data: PaidIn, background: BackgroundTasks, admin: User = Admin, db: Session = Depends(get_db)):
+    """Manual payouts: confirm the money ACTUALLY left the external account (reference required)."""
+    w = db.get(Withdrawal, withdrawal_id)
+    if w is None:
+        raise api_error(404, "not_found", "Withdrawal not found.")
+    w = ps.confirm_paid(db, w, admin.id, data.external_reference, data.proof_url, background)
+    db.commit()
+    return ps.withdrawal_out(w)
+
+
+class FailIn(BaseModel):
+    reason: str = Field(default="", max_length=300)
+
+
+@router.post("/withdrawals/{withdrawal_id}/fail", dependencies=[Depends(rate_limit("wd_fail", 30, 60))])
+def fail(withdrawal_id: int, data: FailIn, background: BackgroundTasks, admin: User = Admin, db: Session = Depends(get_db)):
+    """Manual payouts: the send failed - the reserved amount returns to the wallet."""
+    w = db.get(Withdrawal, withdrawal_id)
+    if w is None:
+        raise api_error(404, "not_found", "Withdrawal not found.")
+    w = ps.mark_failed(db, w, admin.id, data.reason, background)
+    db.commit()
+    return ps.withdrawal_out(w)
+
+
+@router.post("/withdrawals/{withdrawal_id}/reject", dependencies=[Depends(rate_limit("wd_reject", 30, 60))])
 def reject(withdrawal_id: int, data: RejectIn, background: BackgroundTasks, admin: User = Admin, db: Session = Depends(get_db)):
     w = db.get(Withdrawal, withdrawal_id)
     if w is None:
@@ -125,7 +270,7 @@ class AdjustIn(BaseModel):
     reason: str = Field(min_length=5, max_length=200)
 
 
-@router.post("/accounts/{account_id}/adjust")
+@router.post("/accounts/{account_id}/adjust", dependencies=[Depends(rate_limit("wd_adjust", 20, 60))])
 def adjust(account_id: int, data: AdjustIn, admin: User = Admin, db: Session = Depends(get_db)):
     """A correction. Always needs a reason and is recorded in the audit log. (The only way to change a balance by hand.)"""
     a = db.get(WalletAccount, account_id)

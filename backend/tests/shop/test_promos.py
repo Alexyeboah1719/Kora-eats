@@ -256,7 +256,8 @@ def test_unpaid_orders_expire_but_paid_ones_survive(world, shopper, place_order,
     assert db.get(Order, stale["id"]).status == S.CANCELLED and db.get(Order, stale["id"]).cancelled_reason == "Payment timed out"
     assert db.get(Order, paid_late["id"]).status == S.PAID                                         # rescued by verification
     assert set(scheduler.run_cycle(db)) == {"released", "expired", "payments_reconciled", "reminders", "pruned",
-                                            "rec_events_pruned", "withdrawals_reconciled", "food_refunds", "dispatch"}
+                                            "rec_events_pruned", "withdrawals_reconciled", "food_refunds", "refund_reconcile",
+                                            "dispatch", "paystack_float"}
 
 
 # ---------------------------------------------------------------- group orders

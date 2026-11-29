@@ -9,7 +9,7 @@ SAFETY RULES (each is tested):
 import logging
 import re
 import secrets
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 
 from fastapi import BackgroundTasks
@@ -21,16 +21,28 @@ from app.core.config import get_settings
 from app.core.errors import api_error
 from app.core.money import cedis
 from app.core.timeutil import utcnow
+from app.models.admin import SystemSetting
 from app.models.catalog import ApprovalStatus, Vendor
 from app.models.riders import DeliveryRider
+from app.models.user import User, UserRole
 from app.models.wallet import (LedgerEntry, LedgerKind as K, PayoutAccount, PayoutAccountType, WalletAccount, WalletOwner, Withdrawal, WithdrawalStatus as W)
 from app.services import audit_service, notification_service as ns, wallet_service as ws
 from app.services.payment_providers import MOMO_PROVIDERS, ProviderError, ProviderUnreachable, TransferResult, get_provider
 
 logger = logging.getLogger(__name__)
-IN_FLIGHT = (W.PENDING_APPROVAL, W.PROCESSING)
-COUNTED_TODAY = (W.PENDING_APPROVAL, W.PROCESSING, W.SUCCESS)
+# Withdrawals whose money is reserved but not yet confirmed sent. Manual mode adds
+# PENDING_ADMIN_REVIEW and APPROVED; transfers mode uses PENDING_APPROVAL.
+IN_FLIGHT = (W.PENDING_ADMIN_REVIEW, W.PENDING_APPROVAL, W.APPROVED, W.PROCESSING)
+COUNTED_TODAY = (W.PENDING_ADMIN_REVIEW, W.PENDING_APPROVAL, W.APPROVED, W.PROCESSING, W.SUCCESS)
 RECONCILE_AFTER = timedelta(minutes=3)
+
+
+def manual_mode() -> bool:
+    """PAYSTACK STARTER ACCOUNTS CANNOT USE TRANSFERS. In manual mode every withdrawal is
+    reviewed by an admin who sends the money by hand (MoMo / bank) and records the reference.
+    The Paystack Transfers code path below stays for a future Registered Business upgrade."""
+    from app.services import finance_service
+    return finance_service.manual_mode()
 
 
 def q(x) -> Decimal:
@@ -78,7 +90,11 @@ def set_payout_account(db: Session, account: WalletAccount, *, kind: str, provid
         if not (8 <= len(number) <= 20) or not provider_code.strip():
             raise api_error(422, "bad_account", "Enter the bank and a valid account number.")
     try:
-        code = get_provider().create_recipient(db, kind=kind, name=name, account_number=number, provider_code=provider_code.strip())
+        if manual_mode():
+            # Manual payouts never touch Paystack: store the account locally, no recipient code.
+            code = None
+        else:
+            code = get_provider().create_recipient(db, kind=kind, name=name, account_number=number, provider_code=provider_code.strip())
     except ProviderError as e:
         logger.error("could not create payout recipient: %s", e)
         raise api_error(503, "payout_setup_failed", "We couldn't verify that account with our payment partner. Check the details and try again.") from e
@@ -135,6 +151,8 @@ def eligibility(db: Session, account: WalletAccount, now=None) -> dict:
         info.append(f"{cedis(b['pending'])} is still being held for {s.payout_hold_hours} hours after each delivery, in case of disputes or refunds.")
     if s.withdrawal_approval_threshold > 0:
         info.append(f"Withdrawals above {cedis(s.withdrawal_approval_threshold)} are checked by our team before they are sent.")
+    if manual_mode():
+        info.append("Every withdrawal is reviewed by our team and sent manually to your payout account.")
     if s.withdrawal_fee > 0:
         info.append(f"A {cedis(s.withdrawal_fee)} fee applies to each withdrawal.")
     return {"can_withdraw": not reasons, "max_now": float(max(Decimal(0), cap)), "minimum": s.min_withdrawal, "reasons": reasons, "info": info,
@@ -162,9 +180,16 @@ def request_withdrawal(db: Session, account: WalletAccount, amount: Decimal, ide
     if amount <= fee:
         raise api_error(422, "below_minimum", f"The amount must be more than the {cedis(fee)} fee.")
     pa = active_payout(db, account.id)
-    needs_approval = s.withdrawal_approval_threshold > 0 and amount > Decimal(str(s.withdrawal_approval_threshold))
-    w = Withdrawal(account_id=account.id, payout_account_id=pa.id, amount=amount, fee=fee, status=W.PENDING_APPROVAL if needs_approval else W.PROCESSING,
-                   reference="kora-wd-" + secrets.token_hex(10), idempotency_key=idempotency_key)
+    balance_before = ws.balances(db, account.id)["available"]     # snapshot for the admin's review screen
+    if manual_mode():
+        # Every manual payout is reviewed by an admin before any money moves.
+        status, needs_approval = W.PENDING_ADMIN_REVIEW, True
+    else:
+        needs_approval = s.withdrawal_approval_threshold > 0 and amount > Decimal(str(s.withdrawal_approval_threshold))
+        status = W.PENDING_APPROVAL if needs_approval else W.PROCESSING
+    w = Withdrawal(account_id=account.id, payout_account_id=pa.id, amount=amount, fee=fee, status=status,
+                   reference="kora-wd-" + secrets.token_hex(10), idempotency_key=idempotency_key,
+                   balance_before=balance_before)
     db.add(w)
     db.flush()
     now = utcnow()
@@ -177,13 +202,25 @@ def request_withdrawal(db: Session, account: WalletAccount, amount: Decimal, ide
         audit_service.record(db, "withdrawal_needs_approval", user_id, detail=f"{w.reference} {amount}")
         if user_id:
             ns.notify(db, user_id, "withdrawal", "Withdrawal received", f"{cedis(amount)} is waiting for a quick check by our team. We'll notify you when it's sent.", None, background=background)
+        if manual_mode():
+            _notify_admins_pending(db, w, account, background)
     else:
         dispatch(db, w, background)
     return w
 
 
+def _notify_admins_pending(db: Session, w: Withdrawal, account: WalletAccount, background=None) -> None:
+    """Tell every admin a manual payout request is waiting for review."""
+    for admin_id in db.scalars(select(User.id).where(User.role == UserRole.ADMIN, User.is_active.is_(True))).all():
+        ns.notify(db, admin_id, "withdrawal_request", "New withdrawal request",
+                  f"{cedis(w.amount)} requested (ref {w.reference}). Review it under Admin → Withdrawal mgmt.",
+                  "/admin/dashboard.html#withdrawals", background=background)
+
+
 # ------------------------------------------------------------------ sending, and learning what happened
 def dispatch(db: Session, w: Withdrawal, background: BackgroundTasks | None = None) -> None:
+    if manual_mode():
+        raise api_error(409, "manual_payout", "Manual payouts are sent by an admin, not by the payment provider.")
     pa = db.get(PayoutAccount, w.payout_account_id)
     try:
         result = get_provider().initiate_transfer(db, reference=w.reference, amount=w.amount - w.fee, recipient_code=pa.recipient_code, reason="KORA EATS payout")
@@ -235,6 +272,8 @@ def _return_funds(db: Session, w: Withdrawal, note: str) -> None:
 
 def handle_transfer_webhook(db: Session, reference: str | None, background: BackgroundTasks | None = None) -> None:
     """A transfer.success / failed / reversed webhook arrived (already signature-checked). We never trust its content: we ask Paystack."""
+    if manual_mode():
+        return                                                        # Starter account: no transfers exist to reconcile
     w = db.scalar(select(Withdrawal).where(Withdrawal.reference == reference)) if reference else None
     if w is None or w.status not in (W.PROCESSING, W.SUCCESS):
         return
@@ -245,7 +284,10 @@ def handle_transfer_webhook(db: Session, reference: str | None, background: Back
 
 
 def reconcile_processing(db: Session) -> int:
-    """Background job: ask Paystack about every withdrawal that has been PROCESSING for a while, until we have a definite answer."""
+    """Background job: ask Paystack about every withdrawal that has been PROCESSING for a while, until we have a definite answer.
+    Manual-mode withdrawals are sent by hand: Paystack knows nothing about them, so there is nothing to reconcile."""
+    if manual_mode():
+        return 0
     n = 0
     old = utcnow() - RECONCILE_AFTER
     for w in db.scalars(select(Withdrawal).where(Withdrawal.status == W.PROCESSING, Withdrawal.requested_at < old).limit(50)).all():
@@ -258,9 +300,110 @@ def reconcile_processing(db: Session) -> int:
     return n
 
 
+# ------------------------------------------------------------------ is there enough money at Paystack to pay everyone?
+FLOAT_ALERT_EVERY = timedelta(hours=6)
+_FLOAT_STATE = "paystack_float_state"            # SystemSetting rows (ignored by settings overrides): survive restarts
+_FLOAT_ALERTED = "paystack_float_alerted_at"
+
+
+def payout_liabilities(db: Session) -> dict:
+    """What the Paystack balance must cover for the platform to keep every promise:
+    earnings owed to vendors and riders (held or available), withdrawals already committed,
+    approved food refunds not yet sent, plus a safety buffer for COD-refusal losses.
+    COD cash still in riders' hands is NOT counted: it was never in Paystack and arrives as remittances."""
+    from app.models.orders import Order, OrderStatus as S
+    from app.services import return_service
+    s = get_settings()
+    if manual_mode():
+        # Manual payouts leave the settlement account by hand; the only thing that still
+        # draws from the Paystack balance itself is the Refunds API (pending food refunds).
+        refunds = Decimal("0")
+        for o in db.scalars(select(Order).where(Order.food_refund_pending.is_(True),
+                                              Order.food_refund_reference.is_(None),
+                                              Order.status == S.RETURNED_TO_VENDOR).limit(200)):
+            refunds += return_service.refund_amount(o)
+        return {"owed_to_vendors_riders": Decimal("0"), "withdrawals_in_flight": Decimal("0"),
+                "refunds_pending": refunds, "buffer": Decimal("0"), "required": refunds}
+    totals = (select(LedgerEntry.account_id, func.sum(LedgerEntry.amount).label("total"))
+              .group_by(LedgerEntry.account_id).subquery())
+    owed = Decimal(db.scalar(
+        select(func.coalesce(func.sum(func.greatest(totals.c.total, 0)), 0))
+        .join(WalletAccount, WalletAccount.id == totals.c.account_id)
+        .where(WalletAccount.owner_type.in_([WalletOwner.VENDOR, WalletOwner.RIDER]),
+               WalletAccount.deleted_at.is_(None)))) or Decimal("0")
+    in_flight = Decimal(db.scalar(select(func.coalesce(func.sum(Withdrawal.amount), 0))
+                                 .where(Withdrawal.status.in_(IN_FLIGHT), Withdrawal.deleted_at.is_(None)))) or Decimal("0")
+    refunds = Decimal("0")
+    for o in db.scalars(select(Order).where(Order.food_refund_pending.is_(True),
+                                          Order.food_refund_reference.is_(None),
+                                          Order.status == S.RETURNED_TO_VENDOR).limit(200)):
+        refunds += return_service.refund_amount(o)
+    buffer = Decimal(str(s.paystack_float_buffer))
+    return {"owed_to_vendors_riders": owed, "withdrawals_in_flight": in_flight, "refunds_pending": refunds,
+            "buffer": buffer, "required": owed + in_flight + refunds + buffer}
+
+
+def float_check(db: Session) -> Decimal:
+    """Scheduler job: warn admins when Paystack's available balance can't cover what the system owes.
+    Returns the shortfall in cedis (0 when healthy, or when Paystack can't be reached)."""
+    try:
+        available = get_provider().balance(db)
+    except ProviderError as e:
+        logger.warning("float check: could not read the Paystack balance: %s", e)
+        return Decimal("0")
+    liab = payout_liabilities(db)
+    shortfall = liab["required"] - available
+    _float_alerts(db, available, liab, shortfall)
+    db.commit()
+    return max(shortfall, Decimal("0"))
+
+
+def _kv(db: Session, key: str) -> str | None:
+    row = db.get(SystemSetting, key)
+    return row.value if row else None
+
+
+def _kv_set(db: Session, key: str, value: str) -> None:
+    row = db.get(SystemSetting, key) or SystemSetting(key=key, value=value[:60])
+    row.value = value[:60]
+    db.add(row)
+
+
+def _float_alerts(db: Session, available: Decimal, liab: dict, shortfall: Decimal) -> None:
+    state = _kv(db, _FLOAT_STATE)
+    if shortfall <= 0:
+        if state == "short":
+            _kv_set(db, _FLOAT_STATE, "ok")
+            _notify_admins(db, "Paystack float recovered",
+                           f"Your Paystack balance ({cedis(available)}) again covers what the platform owes "
+                           f"({cedis(liab['required'])}).")
+        return
+    try:
+        alerted_at = datetime.fromisoformat(_kv(db, _FLOAT_ALERTED) or "")
+    except (ValueError, TypeError):
+        alerted_at = None
+    if state == "short" and alerted_at is not None and utcnow() - alerted_at < FLOAT_ALERT_EVERY:
+        return                                                        # already warned recently; don't spam every minute
+    _kv_set(db, _FLOAT_STATE, "short")
+    _kv_set(db, _FLOAT_ALERTED, utcnow().isoformat())
+    _notify_admins(db, "Paystack balance below what you owe",
+                   f"Paystack has {cedis(available)} available but the platform owes {cedis(liab['required'])} "
+                   f"(vendors/riders {cedis(liab['owed_to_vendors_riders'])}, withdrawals in flight "
+                   f"{cedis(liab['withdrawals_in_flight'])}, refunds pending {cedis(liab['refunds_pending'])}, "
+                   f"buffer {cedis(liab['buffer'])}). Top up the Paystack balance — or ask Paystack support about "
+                   f"Manual Payouts so collections stay there — before transfers and refunds start failing.")
+
+
+def _notify_admins(db: Session, title: str, body: str) -> None:
+    for admin_id in db.scalars(select(User.id).where(User.role == UserRole.ADMIN, User.is_active.is_(True))).all():
+        ns.notify(db, admin_id, "paystack_float", title, body, "/admin/dashboard.html")
+
+
 # ------------------------------------------------------------------ admin
 def approve(db: Session, w: Withdrawal, admin_id, background: BackgroundTasks | None = None) -> Withdrawal:
+    """Transfers mode only: a large withdrawal is approved and Paystack sends it."""
     w = db.scalar(select(Withdrawal).where(Withdrawal.id == w.id).with_for_update())
+    _forbid_self(db, w, admin_id)
     if w.status != W.PENDING_APPROVAL:
         raise api_error(409, "not_pending", "This withdrawal isn't waiting for approval.")
     w.status, w.approved_by = W.PROCESSING, admin_id
@@ -269,10 +412,128 @@ def approve(db: Session, w: Withdrawal, admin_id, background: BackgroundTasks | 
     return w
 
 
+# ------------------------------------------------------------------ manual payouts (Starter account)
+# The admin sends the money themselves from the bank / MoMo account Paystack settles into,
+# then records the external reference (and proof) here. Money is only "sent" when the admin
+# confirms it - approval alone never moves anything.
+
+def _manual_w(db: Session, withdrawal_id: int) -> Withdrawal:
+    if not manual_mode():
+        raise api_error(409, "not_manual_mode", "This account is configured for automated payouts.")
+    w = db.scalar(select(Withdrawal).where(Withdrawal.id == withdrawal_id).with_for_update())
+    if w is None:
+        raise api_error(404, "not_found", "Withdrawal not found.")
+    return w
+
+
+def _owner_user(db: Session, w: Withdrawal):
+    acct = db.get(WalletAccount, w.account_id)
+    _, user_id, _ = owner_of(db, acct)
+    return user_id
+
+
+def _forbid_self(db: Session, w: Withdrawal, admin_id) -> None:
+    """An admin may never action a withdrawal that pays out to their own user account."""
+    if admin_id is not None and _owner_user(db, w) == admin_id:
+        raise api_error(403, "self_dealing", "You can't action your own withdrawal request.")
+
+
+def review_approve(db: Session, w: Withdrawal, admin_id, background: BackgroundTasks | None = None) -> Withdrawal:
+    """Admin approves a manual payout request. Funds stay reserved; nothing is sent yet."""
+    w = db.scalar(select(Withdrawal).where(Withdrawal.id == w.id).with_for_update())
+    _forbid_self(db, w, admin_id)
+    if w.status != W.PENDING_ADMIN_REVIEW:
+        raise api_error(409, "not_pending", "This withdrawal isn't waiting for review.")
+    from app.services import finance_service
+    finance_service.assert_payout_funds(db, w.amount, "withdrawal", exclude_withdrawal_id=w.id)
+    w.status, w.approved_by = W.APPROVED, admin_id
+    audit_service.record(db, "withdrawal_approved_manual", admin_id, detail=f"{w.reference} {w.amount}")
+    user_id = _owner_user(db, w)
+    if user_id:
+        ns.notify(db, user_id, "withdrawal", "Withdrawal approved",
+                  f"Your withdrawal of {cedis(w.amount)} was approved. Our team will send it shortly.",
+                  None, background=background)
+    return w
+
+
+def begin_processing(db: Session, w: Withdrawal, admin_id, background: BackgroundTasks | None = None) -> Withdrawal:
+    """Admin has started sending the money (e.g. submitted the MoMo payout)."""
+    w = db.scalar(select(Withdrawal).where(Withdrawal.id == w.id).with_for_update())
+    _forbid_self(db, w, admin_id)
+    if w.status != W.APPROVED:
+        raise api_error(409, "not_approved", "Only an approved withdrawal can be marked as processing.")
+    from app.services import finance_service
+    finance_service.assert_payout_funds(db, w.amount, "withdrawal", exclude_withdrawal_id=w.id)
+    w.status = W.PROCESSING
+    audit_service.record(db, "withdrawal_processing", admin_id, detail=f"{w.reference} {w.amount}")
+    user_id = _owner_user(db, w)
+    if user_id:
+        ns.notify(db, user_id, "withdrawal", "Withdrawal being sent",
+                  f"Your withdrawal of {cedis(w.amount)} is being sent to your payout account.", None, background=background)
+    return w
+
+
+def confirm_paid(db: Session, w: Withdrawal, admin_id, external_reference: str, proof_url: str | None = None,
+                 background: BackgroundTasks | None = None) -> Withdrawal:
+    """The admin confirms the money ACTUALLY left the external account. Requires the
+    MoMo/bank transaction reference. This is the only step that marks a manual payout sent."""
+    w = db.scalar(select(Withdrawal).where(Withdrawal.id == w.id).with_for_update())
+    _forbid_self(db, w, admin_id)
+    if w.status != W.PROCESSING:
+        raise api_error(409, "not_processing", "Mark the withdrawal as processing before confirming payment.")
+    ref = (external_reference or "").strip()
+    if not ref:
+        raise api_error(422, "reference_required", "Enter the transaction reference from your bank / MoMo send.")
+    from app.services import finance_service
+    finance_service.assert_payout_funds(db, w.amount, "withdrawal", exclude_withdrawal_id=w.id, settled_only=True)
+    w.status, w.processed_at, w.paid_by = W.SUCCESS, utcnow(), admin_id
+    w.external_reference, w.proof_url = ref[:80], (proof_url or None)
+    w.failure_reason = None
+    audit_service.record(db, "withdrawal_paid_manual", admin_id, detail=f"{w.reference} {w.amount} ext={ref[:40]}")
+    user_id = _owner_user(db, w)
+    if user_id:
+        ns.notify(db, user_id, "withdrawal", "Money sent",
+                  f"{cedis(w.amount)} was sent to your payout account (ref {ref[:30]}).", None, background=background)
+    return w
+
+
+def mark_failed(db: Session, w: Withdrawal, admin_id, reason: str, background: BackgroundTasks | None = None) -> Withdrawal:
+    """The manual payout did not go through: release the reserved amount back to the wallet."""
+    w = db.scalar(select(Withdrawal).where(Withdrawal.id == w.id).with_for_update())
+    _forbid_self(db, w, admin_id)
+    if w.status not in (W.APPROVED, W.PROCESSING):
+        raise api_error(409, "not_in_flight", "Only an approved or processing withdrawal can be marked failed.")
+    _return_funds(db, w, "Manual payout failed: money returned")
+    w.status, w.processed_at, w.failure_reason = W.FAILED, utcnow(), (reason or "")[:300] or "Payout failed"
+    audit_service.record(db, "withdrawal_failed_manual", admin_id, detail=f"{w.reference}: {w.failure_reason[:100]}")
+    user_id = _owner_user(db, w)
+    if user_id:
+        ns.notify(db, user_id, "withdrawal", "Withdrawal didn't go through",
+                  f"{cedis(w.amount)} is back in your wallet. {w.failure_reason}", None, background=background)
+    return w
+
+
+def cancel(db: Session, w: Withdrawal, user_id, background: BackgroundTasks | None = None) -> Withdrawal:
+    """The owner cancels their own request while it is still only waiting for review."""
+    w = db.scalar(select(Withdrawal).where(Withdrawal.id == w.id).with_for_update())
+    acct = db.get(WalletAccount, w.account_id)
+    owner_id = _owner_user(db, w)
+    if owner_id != user_id:
+        raise api_error(403, "forbidden", "Not your withdrawal.")
+    if w.status != W.PENDING_ADMIN_REVIEW:
+        raise api_error(409, "too_late", "This withdrawal is already being processed and can't be cancelled.")
+    _return_funds(db, w, "Withdrawal cancelled by owner")
+    w.status, w.processed_at = W.CANCELLED, utcnow()
+    audit_service.record(db, "withdrawal_cancelled", user_id, detail=f"{w.reference} {w.amount}")
+    return w
+
+
 def reject(db: Session, w: Withdrawal, admin_id, reason: str, background: BackgroundTasks | None = None) -> Withdrawal:
     w = db.scalar(select(Withdrawal).where(Withdrawal.id == w.id).with_for_update())
-    if w.status != W.PENDING_APPROVAL:
-        raise api_error(409, "not_pending", "This withdrawal isn't waiting for approval.")
+    _forbid_self(db, w, admin_id)
+    allowed = (W.PENDING_APPROVAL, W.PENDING_ADMIN_REVIEW, W.APPROVED) if manual_mode() else (W.PENDING_APPROVAL,)
+    if w.status not in allowed:
+        raise api_error(409, "not_pending", "This withdrawal can't be rejected in its current state.")
     _return_funds(db, w, "Withdrawal declined: money returned")
     w.status, w.approved_by, w.processed_at, w.failure_reason = W.REJECTED, admin_id, utcnow(), reason[:300]
     audit_service.record(db, "withdrawal_rejected", admin_id, detail=f"{w.reference}: {reason[:100]}")
@@ -284,4 +545,5 @@ def reject(db: Session, w: Withdrawal, admin_id, reason: str, background: Backgr
 
 def withdrawal_out(w: Withdrawal) -> dict:
     return {"id": w.id, "amount": float(w.amount), "fee": float(w.fee), "you_receive": float(w.amount - w.fee), "status": w.status.value, "reference": w.reference,
-            "requested_at": w.requested_at.isoformat(), "processed_at": w.processed_at.isoformat() if w.processed_at else None, "failure_reason": w.failure_reason}
+            "requested_at": w.requested_at.isoformat(), "processed_at": w.processed_at.isoformat() if w.processed_at else None, "failure_reason": w.failure_reason,
+            "external_reference": w.external_reference, "proof_url": w.proof_url}

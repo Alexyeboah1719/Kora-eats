@@ -134,7 +134,7 @@ def admin_set_status(order_id: int, data: OrderStatusIn, background: BackgroundT
 @router.post("/orders/{order_id}/refund/approve")
 def refund_approve(order_id: int, background: BackgroundTasks, admin: User = Depends(require_roles(UserRole.ADMIN)),
                    db: Session = Depends(get_db)):
-    """Approve a customer's prepaid refund request: 80% of the food cost goes back to their payment method."""
+    """Approve a customer's prepaid no-show refund request: `no_show_refund_percent`% of the food cost goes back."""
     o = order_service.lock_order(db, order_id)
     if o is None:
         raise api_error(404, "not_found", "Order not found.")

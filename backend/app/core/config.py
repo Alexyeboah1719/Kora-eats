@@ -56,11 +56,15 @@ class Settings(BaseSettings):
     withdrawal_approval_threshold: float = 1000.0   # withdrawals above this wait for an admin to approve (0 = never wait)
     withdrawal_fee: float = 0.0           # flat fee charged to the user per withdrawal (0 = the platform absorbs Paystack's transfer fee)
     payout_account_cooldown_hours: int = 24   # after adding/changing a payout account, wait this long before withdrawing (account-takeover protection)
+    paystack_float_buffer: float = 500.0      # GH₵ safety buffer the Paystack balance should keep above money owed to vendors/riders (covers COD-refusal losses)
+    payout_mode: str = "manual"               # manual | paystack_transfers — Starter Business accounts CANNOT use Transfers: keep "manual".
+                                              # manual = admin reviews every withdrawal and sends money by hand, recording the reference.
     cod_enabled: int = 1                  # pay on delivery on/off (1 or 0)
     cod_max_order_total: float = 150.0    # cash orders above this must be paid online
     cod_rider_max_cash_in_hand: float = 300.0   # a rider holding more unremitted cash than this can't take pay-on-delivery orders
     cod_max_failures: int = 2             # customers who refuse to pay this many times lose pay-on-delivery for a while
     cod_block_days: int = 30
+    no_show_refund_percent: float = 50.0  # prepaid no-show: % of the FOOD cost refunded to the customer (vendor+rider were paid; the platform keeps the rest)
     # Recommendation engine weights (relative importance, 0 = ignore). Editable by admins under AI settings.
     rec_w_value: float = 1.0              # does the price/total fit the budget and the customer's usual spend
     rec_w_distance: float = 0.8           # how close the vendor is
@@ -115,6 +119,8 @@ class Settings(BaseSettings):
     def check_payment_config(self):
         if self.payment_provider not in ("dev", "paystack"):
             raise ValueError("PAYMENT_PROVIDER must be dev or paystack")
+        if self.payout_mode not in ("manual", "paystack_transfers"):
+            raise ValueError("PAYOUT_MODE must be manual or paystack_transfers")
         if self.payment_provider == "paystack" and self.environment == "production" and not self.paystack_secret_key.startswith("sk_"):
             raise ValueError("PAYSTACK_SECRET_KEY (sk_...) is required when PAYMENT_PROVIDER=paystack in production")
         return self

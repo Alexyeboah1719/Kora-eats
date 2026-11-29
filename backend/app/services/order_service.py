@@ -240,7 +240,8 @@ def order_out(db: Session, o: Order, for_vendor: bool = False) -> dict:
         "return_reason": o.return_reason, "return_outcome": o.return_outcome,
         "refund_status": o.refund_status, "refund_requested_at": o.refund_requested_at.isoformat() if o.refund_requested_at else None,
         "refund_review_note": o.refund_review_note, "refund_done": o.food_refunded_at is not None,
-        "refund_amount": float(pricing_service.money(max(Decimal("0"), (o.total - (o.delivery_fee or Decimal("0"))) * Decimal("0.8"))))
+        "refund_amount": float(pricing_service.money(max(Decimal("0"), (o.total - (o.delivery_fee or Decimal("0")))
+                                                       * Decimal(str(get_settings().no_show_refund_percent)) / Decimal("100"))))
         if o.return_outcome == "FOOD_REFUND" else None,
     }
     for fn in _serializers:

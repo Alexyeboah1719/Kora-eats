@@ -65,6 +65,7 @@ def ps_(monkeypatch):
     monkeypatch.setattr(s, "payment_provider", "paystack")
     monkeypatch.setattr(s, "paystack_secret_key", KEY)
     monkeypatch.setattr(s, "payout_account_cooldown_hours", 0)
+    monkeypatch.setattr(s, "payout_mode", "paystack_transfers")   # these tests exercise the Transfers path (future Registered Business upgrade)
     monkeypatch.setattr(payment_providers.httpx, "request", fake.request)
     return fake
 
