@@ -43,7 +43,7 @@
           Dash.stat(App.money(b.pending), "Still held (not ready yet)"),
           Dash.stat(App.money(b.commission_paid || 0), prefix === "/rider" ? "KORA EATS cut" : "Commission paid to KORA EATS"),
           Dash.stat(App.money(w.total_withdrawn || 0), "Total withdrawn"),
-          prefix === "/rider" ? Dash.stat(App.money(b.cash_in_hand), "Cash you must hand in") : Dash.stat(App.money(b.withdrawable), "Can withdraw now"),
+          prefix === "/rider" ? Dash.stat(App.money(b.cash_in_hand), "Cash collected — being deducted") : Dash.stat(App.money(b.withdrawable), "Can withdraw now"),
         ];
         if ((w.owed_to_platform || 0) > 0)
           statCells.push(Dash.stat(App.money(w.owed_to_platform), "You owe KORA EATS"));
@@ -69,8 +69,9 @@
           <div class="stat-grid">${statCells.join("")}</div>
           ${(w.owed_to_platform || 0) > 0 ? `<div class="alert alert-warning py-2 small mb-2"><i class="bi bi-exclamation-triangle"></i> You owe KORA EATS <strong>${App.money(w.owed_to_platform)}</strong> — it's deducted automatically from your next earnings.</div>` : ""}
           ${prefix === "/rider" && (b.cash_in_hand || 0) > 0 ? `<div class="chart-box mb-3"><h2 class="h6">Cash you collected</h2>
-            <p class="small mb-2">You collected <strong>${App.money(b.cash_in_hand)}</strong> cash from customers. This is kept separate from your wallet earnings and from Paystack. When you hand it to KORA EATS, record it here.</p>
-            <button class="btn btn-dark btn-sm" id="wd-cash"><i class="bi bi-cash"></i> I've handed in cash</button></div>` : ""}
+            <p class="small mb-0">You collected <strong>${App.money(b.cash_in_hand)}</strong> cash from customers — you keep it, no need to hand anything in.
+            It's being <strong>deducted from your wallet earnings automatically</strong>: your next online deliveries will first pay this back,
+            and you can't take more cash orders until it clears. It's kept fully separate from Paystack money.</p></div>` : ""}
           <p class="meta mb-2">${App.esc(w.explain || "")}${w.rates ? ` &middot; ${w.rates.commission_percent !== undefined ? w.rates.commission_percent + "% commission" : w.rates.deduction_percent + "% deduction"}` : ""}</p>
           <div class="chart-box mb-3"><h2 class="h6">Where we send your money</h2>${paHtml}</div>
           <div class="chart-box mb-3"><h2 class="h6">Withdraw</h2>
@@ -90,17 +91,6 @@
           <div class="chart-box"><h2 class="h6">Earnings statement</h2>
             ${groups.length ? Dash.table(["When", "Order", "Status", "Breakdown", "Net", "Note"], groups) : App.empty("bi-journal-text", "Nothing here yet", "Your sales, deliveries and payouts will appear here.")}</div>`;
 
-        const cashBtn = el.querySelector("#wd-cash");
-        if (cashBtn) cashBtn.addEventListener("click", async () => {
-          const vals = await Dash.formModal({ title: "Record cash you handed in", submitLabel: "Record", fields: [
-            { name: "amount", label: `Amount handed in (GH₵) — you hold ${Number(b.cash_in_hand).toFixed(2)}`, type: "number", required: true, step: "0.01", min: 0.01, max: Number(b.cash_in_hand) },
-            { name: "reference", label: "MoMo / cash reference (optional)", type: "text", maxlength: 60 },
-            { name: "note", label: "Note (optional)", type: "text", maxlength: 200 }] });
-          if (!vals) return;
-          const r = await App.call("/rider/wallet/cash-remittance", { method: "POST", body: {
-            amount: Number(vals.amount), reference: vals.reference || null, note: vals.note || null } });
-          if (r) { UI.toast("Cash hand-in recorded — our team will confirm it arrived."); paint(); }
-        });
         const po = el.querySelector("#wd-payout"); if (po) po.addEventListener("click", () => payoutSetup(prefix, el, paint));
         el.querySelectorAll("[data-wd-cancel]").forEach((b) => b.addEventListener("click", async () => {
           if (!await Dash.confirmBox("Cancel this withdrawal? The money goes back to your wallet.")) return;

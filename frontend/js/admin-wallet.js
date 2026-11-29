@@ -28,7 +28,7 @@ Dash.register("admin", { id: "wallets", label: "Money overview", icon: "bi-walle
         ${Dash.stat(App.money(r.net_revenue), `KORA EATS earnings (${days} days)`)}
         ${Dash.stat(App.money(owed.vendors?.available || 0), "Vendors can withdraw now")}
         ${Dash.stat(App.money(owed.riders?.available || 0), "Riders can withdraw now")}
-        ${Dash.stat(App.money(ov.cash_with_riders.total), "Cash riders haven't handed in")}
+        ${Dash.stat(App.money(ov.cash_with_riders.total), "Cash riders are repaying")}
         ${Dash.stat(App.money(recon.expected_paystack_balance), "Paystack money not yet counted")}
       </div>
       ${wdCounts ? `<p class="meta mb-0">Payout requests: ${wdCounts}</p>` : ""}
@@ -41,8 +41,8 @@ Dash.register("admin", { id: "wallets", label: "Money overview", icon: "bi-walle
       <div class="chart-box mt-3"><h2 class="h6">Does the money add up?</h2>
         <p class="small mb-1">Recorded in wallets: <strong>${App.money(recon.ledger_balance)}</strong> &middot; Orders paid but not finished yet: <strong>${App.money(recon.paid_orders_in_progress)}</strong>${recon.debt_payments_received ? ` &middot; Customer debt payments in: <strong>${App.money(recon.debt_payments_received)}</strong>` : ""} &middot; Paystack should be holding: <strong>${App.money(recon.expected_paystack_balance)}</strong></p>
         <p class="meta mb-0">${App.esc(recon.note)}</p></div>
-      ${cashRows ? `<div class="chart-box mt-3"><h2 class="h6">Cash riders collected but haven't handed in</h2>
-        <div class="table-wrap"><table class="table table-sm align-middle mb-0"><thead><tr><th>Rider</th><th class="text-end">Cash in hand</th></tr></thead><tbody>${cashRows}</tbody></table></div></div>` : ""}
+      ${cashRows ? `<div class="chart-box mt-3"><h2 class="h6">COD cash riders are repaying through earnings</h2>
+        <div class="table-wrap"><table class="table table-sm align-middle mb-0"><thead><tr><th>Rider</th><th class="text-end">Still owed</th></tr></thead><tbody>${cashRows}</tbody></table></div></div>` : ""}
       <div class="chart-box mt-3"><h2 class="h6">Recent orders — our cut</h2>
         ${recentRows.length ? Dash.table(["Order", "ID", "Our earnings"], recentRows) : App.empty("bi-receipt", "No earnings yet", "")}</div>`;
 

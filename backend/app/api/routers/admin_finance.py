@@ -113,25 +113,6 @@ def debts(db: Session = Depends(get_db)):
     return {"commission_debts": fs.commission_debts(db), "rider_cash": fs.rider_cash(db)}
 
 
-class RemitIn(BaseModel):
-    rider_id: int
-    amount: Decimal = Field(gt=0, le=1_000_000, decimal_places=2)
-    reference: str = Field(min_length=3, max_length=60)
-    note: str | None = Field(default=None, max_length=200)
-
-
-@router.post("/cash-remittances", status_code=201, dependencies=[Depends(rate_limit("fin_remit", 30, 60))])
-def record_remittance(data: RemitIn, admin: User = Admin, db: Session = Depends(get_db)):
-    """Record cash / MoMo a rider physically handed over outside Paystack."""
-    rider = db.get(DeliveryRider, data.rider_id)
-    if rider is None:
-        raise api_error(404, "not_found", "Rider not found.")
-    rem = fs.record_cash_remittance(db, rider, data.amount, data.reference, admin.id, data.note)
-    db.commit()
-    return {"id": rem.id, "rider_id": rem.rider_id, "amount": float(rem.amount), "reference": rem.reference,
-            "created_at": rem.created_at.isoformat()}
-
-
 @router.get("/rider-cash/{rider_id}")
 def rider_cash_detail(rider_id: int, db: Session = Depends(get_db)):
     """Order-level COD cash reconciliation for one rider: collected amounts, the

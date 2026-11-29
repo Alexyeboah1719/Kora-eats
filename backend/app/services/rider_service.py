@@ -29,6 +29,29 @@ def _active_count(db: Session, rider: DeliveryRider) -> int:
                      .where(Delivery.rider_id == rider.id, Order.status.in_(ACTIVE_STATUSES)))
 
 
+def cod_block_reason(db: Session, rider: DeliveryRider, order: Order) -> str | None:
+    """Why this rider can't take this COD order without exceeding the cash-in-hand cap, else None.
+
+    Projected cash in hand = the unrecovered COD debt already on the wallet + COD orders
+    already accepted but not yet delivered + this order's share (total minus the rider's
+    keep). The debt is repaid automatically from future earnings - the rider can't take
+    more cash orders until it drops back under the cap."""
+    if order.payment_mode != "COD":
+        return None
+    from app.services import wallet_service as ws
+    max_cash = Decimal(str(get_settings().cod_rider_max_cash_in_hand))
+    held = ws.balances(db, ws.rider_account(db, rider.id).id)["cash_in_hand"]
+    pending = db.scalars(select(Order).join(Delivery, Delivery.order_id == Order.id)
+                         .where(Delivery.rider_id == rider.id, Order.status.in_(ACTIVE_STATUSES),
+                                Order.payment_mode == "COD")).all()
+    committed = held + sum((o.total - earning_for(o) for o in pending), Decimal("0"))
+    projected = committed + order.total - earning_for(order)
+    if projected > max_cash:
+        return (f"This cash order would leave about GH₵{projected:.2f} of customer cash unpaid — over the "
+                f"GH₵{max_cash:.0f} limit. It clears automatically as your earnings come in.")
+    return None
+
+
 def rider_view(db: Session, o: Order, d: Delivery | None = None) -> dict:
     """What a rider needs to see: where to pick up, where to deliver, what they earn."""
     return {
@@ -88,6 +111,9 @@ def accept(db: Session, rider: DeliveryRider, order_id: int, background: Backgro
         raise api_error(409, "pickup_order", "This is a pickup order. The customer collects it from the vendor.")
     if o.status != S.READY_FOR_PICKUP or db.scalar(select(Delivery.id).where(Delivery.order_id == o.id)):
         raise api_error(409, "already_taken", "Another rider already took this delivery.")
+    why = cod_block_reason(db, rider, o)
+    if why:
+        raise api_error(409, "cod_limit", why)
     d = Delivery(order_id=o.id, rider_id=rider.id, rider_earning=earning_for(o))
     db.add(d)
     order_service.change_status(db, o, S.RIDER_ASSIGNED, "rider", rider.user_id, f"Accepted by {rider.user.profile.full_name}", background)

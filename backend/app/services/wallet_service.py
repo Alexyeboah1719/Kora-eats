@@ -5,7 +5,7 @@ import logging
 from datetime import timedelta
 from decimal import Decimal
 
-from sqlalchemy import case, func, select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -96,30 +96,12 @@ def balances(db: Session, account_id: int, now=None) -> dict:
     ) or Decimal("0")
     
     total = available + pending
-    
-    # Cash physically in the rider's/vendor's hand that is still owed back: COD collections
-    # are negative ledger entries, remittances positive, so the negated net is what is still
-    # unremitted. The owner's own keep on each COD order (their DELIVERY_PAY / food-sale
-    # entries) is subtracted - that cash was already theirs, never owed to the platform.
-    cash_net = db.scalar(
-        select(func.sum(LedgerEntry.amount))
-        .where(
-            LedgerEntry.account_id == account_id,
-            LedgerEntry.kind.in_([LedgerKind.COD_CASH_COLLECTED, LedgerKind.COD_REMITTANCE])
-        )
-    ) or Decimal("0")
-    cod_order_ids = select(LedgerEntry.order_id).where(
-        LedgerEntry.account_id == account_id, LedgerEntry.kind == LedgerKind.COD_CASH_COLLECTED,
-        LedgerEntry.order_id.is_not(None))
-    kept = db.scalar(
-        select(func.coalesce(func.sum(LedgerEntry.amount), 0))
-        .where(
-            LedgerEntry.account_id == account_id,
-            LedgerEntry.order_id.in_(cod_order_ids),
-            LedgerEntry.kind.notin_([LedgerKind.COD_CASH_COLLECTED, LedgerKind.COD_REMITTANCE])
-        )
-    ) or Decimal("0")
-    cash_in_hand = -cash_net - kept
+
+    # Cash the owner collected but hasn't "repid" yet: COD collections sit as negative
+    # ledger entries and are NEVER handed in - they are recovered automatically by
+    # deducting them from the wallet's earnings. So cash in hand is simply whatever
+    # the wallet still owes: a negative total. Future earnings push it back to zero.
+    cash_in_hand = max(-total, Decimal("0"))
     
     earning_kinds = [LedgerKind.ORDER_SALE, LedgerKind.ORDER_COMMISSION, LedgerKind.DISCOUNT_FUNDING,
                      LedgerKind.DELIVERY_PAY, LedgerKind.DELIVERY_COMMISSION, LedgerKind.COD_CASH_COLLECTED,
@@ -273,33 +255,17 @@ def get_wallet_balance(db: Session, account_id: int) -> tuple[Decimal, Decimal]:
 
 
 def get_rider_cod_balance(db: Session, rider_id: int) -> Decimal:
-    """Calculate rider's COD balance (negative = owes money to platform).
-    
-    Positive balance means rider has paid the platform more than they collected.
-    Negative balance means rider collected cash but hasn't remitted it yet.
-    """
-    settings = get_settings()
-    
+    """Cash the rider still owes back: unremitted COD collections minus their own keeps.
+    Same figure the wallet summary reports as cash_in_hand."""
     wallet = db.scalar(
         select(WalletAccount).where(
             WalletAccount.owner_type == WalletOwner.RIDER,
             WalletAccount.rider_id == rider_id
         )
     )
-    
     if not wallet:
         return Decimal("0")
-    
-    # COD_CASH_COLLECTED is stored negative (cash the rider owes back), COD_REMITTANCE positive.
-    # The negated net is the cash still in hand: positive = unremitted, negative = over-remitted.
-    net = db.scalar(
-        select(func.coalesce(func.sum(LedgerEntry.amount), 0))
-        .where(
-            LedgerEntry.account_id == wallet.id,
-            LedgerEntry.kind.in_([LedgerKind.COD_CASH_COLLECTED, LedgerKind.COD_REMITTANCE])
-        )
-    ) or Decimal("0")
-    return -net
+    return balances(db, wallet.id)["cash_in_hand"]
 
 
 def is_rider_cod_blocked(db: Session, rider_id: int) -> tuple[bool, str]:
@@ -527,71 +493,6 @@ def record_platform_earnings(
     
     db.commit()
     logger.info(f"Recorded platform earnings: GH₵{vendor_commission + rider_commission:.2f}")
-
-
-def process_cod_remittance(
-    db: Session,
-    rider_id: int,
-    amount: Decimal,
-    reference: str,
-) -> tuple[Decimal, Decimal]:
-    """Settle COD cash a rider handed over, oldest orders first.
-
-    Each completed COD delivery order leaves a COD_CASH_COLLECTED entry for the full
-    amount collected. What the rider actually owes back per order is the collected
-    total minus their own keep (the DELIVERY_PAY entry posted at completion) minus
-    whatever was already remitted against that order. Commission was already booked
-    when the order completed, so a remittance only posts COD_REMITTANCE entries -
-    it never touches commission again.
-
-    Returns (amount_settled, Decimal("0")).
-    """
-    wallet = db.scalar(
-        select(WalletAccount).where(
-            WalletAccount.owner_type == WalletOwner.RIDER,
-            WalletAccount.rider_id == rider_id
-        )
-    )
-    if not wallet:
-        raise ValueError("Rider wallet not found")
-
-    # Per-order COD position: collected (positive), keep, already remitted.
-    rows = db.execute(
-        select(LedgerEntry.order_id,
-               func.sum(case((LedgerEntry.kind == LedgerKind.COD_CASH_COLLECTED, -LedgerEntry.amount), else_=0)),
-               func.sum(case((LedgerEntry.kind == LedgerKind.DELIVERY_PAY, LedgerEntry.amount), else_=0)),
-               func.sum(case((LedgerEntry.kind == LedgerKind.COD_REMITTANCE, LedgerEntry.amount), else_=0)))
-        .where(LedgerEntry.account_id == wallet.id,
-               LedgerEntry.kind.in_([LedgerKind.COD_CASH_COLLECTED, LedgerKind.COD_REMITTANCE, LedgerKind.DELIVERY_PAY]),
-               LedgerEntry.order_id.is_not(None))
-        .group_by(LedgerEntry.order_id)
-        .order_by(LedgerEntry.order_id)
-    ).all()
-
-    available_at = utcnow()
-    remaining = q(amount)
-    total_processed = Decimal("0")
-    for order_id, collected, kept, remitted in rows:
-        if remaining <= 0:
-            break
-        outstanding = q(collected - kept - remitted)
-        if outstanding <= 0:
-            continue
-        pay = min(remaining, outstanding)
-        db.add(LedgerEntry(
-            account_id=wallet.id,
-            order_id=order_id,
-            kind=LedgerKind.COD_REMITTANCE,
-            amount=pay,
-            available_at=available_at,
-            note=f"COD cash handed in ({reference})"
-        ))
-        remaining -= pay
-        total_processed += pay
-        logger.info(f"Settled COD remittance for order {order_id}: GH₵{pay:.2f} of GH₵{outstanding:.2f} owed")
-
-    db.commit()
-    return total_processed, Decimal("0")
 
 
 # ------------------------------------------------------------------ posting earnings when an order completes

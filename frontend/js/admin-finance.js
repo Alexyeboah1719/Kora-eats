@@ -41,7 +41,7 @@ Dash.register("admin", { id: "finance", label: "Money & payouts", icon: "bi-bank
       <td>${App.esc(d.name)}</td><td class="text-end">${App.money(d.collected ?? d.cash_in_hand)}</td>
       <td class="text-end">${App.money(d.food_collected || 0)}</td><td class="text-end">${App.money(d.delivery_fees || 0)}</td>
       <td class="text-end">${App.money(d.rider_net_kept || 0)}</td><td class="text-end fw-semibold">${App.money(d.to_remit ?? d.cash_in_hand)}</td>
-      <td class="text-end">${App.money(d.remitted_recorded)}</td><td class="text-end fw-semibold ${d.cash_in_hand > 0 ? "text-danger" : ""}">${App.money(d.cash_in_hand)}</td></tr>`).join("");
+      <td class="text-end fw-semibold ${d.cash_in_hand > 0 ? "text-danger" : ""}">${App.money(d.cash_in_hand)}</td></tr>`).join("");
 
     el.innerHTML = `
       <div class="stat-grid">
@@ -59,10 +59,10 @@ Dash.register("admin", { id: "finance", label: "Money & payouts", icon: "bi-bank
         ${Dash.stat(App.money(ov.rider_cash_outstanding || 0), "Cash riders are holding")}
         ${Dash.stat(App.money(ov.pending_financial_obligations || 0), "Money we still owe")}
         ${Dash.stat(App.money(ov.unreconciled_difference || 0), "Payments not yet matched")}
-        ${Dash.stat(App.money(ov.cash_in_circulation || 0), "Delivery cash not yet handed in")}
+        ${Dash.stat(App.money(ov.cash_in_circulation || 0), "Delivery cash riders are repaying")}
       </div>
       <p class="meta mb-3">How the money flows: customers pay → Paystack collects it → Paystack sends it to your bank/MoMo → you record each arrival as a <strong>settlement</strong> → you pay vendors, riders and refunds by hand from that money.
-        Cash-on-delivery orders skip Paystack: the rider collects cash and hands it to you — record it as a <strong>cash receipt</strong>.
+        Cash-on-delivery orders skip Paystack completely: the rider or vendor keeps the cash and the system deducts what they owe you from their wallet earnings automatically — it clears as future online orders come in.
         ${ov.payout_mode === "manual" ? "Payouts and manual refunds can only be confirmed up to the money you have actually received." : ""}
         ${ov.expected_unsettled_payments ? ` Next Paystack payout should bring about <strong>${App.money(ov.expected_unsettled_payments.amount)}</strong> from ${ov.expected_unsettled_payments.count} payment(s).` : ""}</p>
 
@@ -82,9 +82,9 @@ Dash.register("admin", { id: "finance", label: "Money & payouts", icon: "bi-bank
           ${debtVendor || debtRider ? `<div class="row g-2"><div class="col-6"><div class="table-wrap"><table class="table table-sm mb-0"><tbody>${debtVendor}</tbody></table></div></div>
             <div class="col-6"><div class="table-wrap"><table class="table table-sm mb-0"><tbody>${debtRider}</tbody></table></div></div></div>`
             : `<div class="meta mb-2">None.</div>`}
-          <div class="small mb-1 mt-2"><strong>Cash riders collected but haven't handed in</strong> — they must pay this to you:</div>
-          ${cashRows ? `<div class="table-wrap"><table class="table table-sm align-middle mb-2"><thead><tr><th>Rider</th><th class="text-end">Total collected</th><th class="text-end">Food money</th><th class="text-end">Delivery fees</th><th class="text-end">Rider keeps</th><th class="text-end">Should hand in</th><th class="text-end">Already handed in</th><th class="text-end">Still holding</th></tr></thead><tbody>${cashRows}</tbody></table></div>` : `<div class="meta mb-2">None.</div>`}
-          <div class="small meta">Riders record their own cash hand-ins from their wallet — no admin entry needed. Cash is always kept separate from Paystack money.</div>
+          <div class="small mb-1 mt-2"><strong>Cash riders collected on deliveries</strong> — they keep the cash; it's deducted from their wallet earnings automatically:</div>
+          ${cashRows ? `<div class="table-wrap"><table class="table table-sm align-middle mb-2"><thead><tr><th>Rider</th><th class="text-end">Total collected</th><th class="text-end">Food money</th><th class="text-end">Delivery fees</th><th class="text-end">Rider keeps</th><th class="text-end">Owes you</th><th class="text-end">Still being deducted</th></tr></thead><tbody>${cashRows}</tbody></table></div>` : `<div class="meta mb-2">None.</div>`}
+          <div class="small meta">No cash changes hands for deliveries — the debt clears itself as the rider's future online earnings come in. Cash is always kept separate from Paystack money.</div>
           <div class="small mt-2"><strong>Downloadable reports</strong> (verified records only):</div>
           <div class="d-flex gap-2 flex-wrap mt-1">
             ${[["summary", "Summary"], ["revenue", "Revenue"], ["earnings", "Earnings"], ["cod", "COD reconciliation"],
@@ -107,10 +107,10 @@ Dash.register("admin", { id: "finance", label: "Money & payouts", icon: "bi-bank
         ${txnRows.length ? Dash.table(["When", "What happened", "Reference", "Order", "Who", "Done by", "Detail", "Amount", "Status"], txnRows)
           : App.empty("bi-journal-text", "No money movements yet", "Customer payments, Paystack payouts, payouts to vendors/riders, refunds and cash handed in will appear here.")}</div>
 
-      <div class="chart-box mt-3"><h2 class="h6">Cash riders have handed you</h2>
-        <p class="small meta mb-2">Riders record their own hand-ins from their wallet — this list is automatic. If a rider can't, you can record one for them.</p>
+      <div class="chart-box mt-3"><h2 class="h6">Cash hand-ins recorded</h2>
+        <p class="small meta mb-2">Old records only — riders no longer hand cash in; COD cash is now deducted from their earnings automatically.</p>
         ${remitRows.length ? Dash.table(["When", "Rider", "Amount", "Reference", "How", "Note"], remitRows)
-          : App.empty("bi-cash", "No cash handed in yet", "When a rider gives you cash or MoMo from delivery orders, they'll record it in their wallet.")}</div>`;
+          : App.empty("bi-cash", "No cash hand-ins recorded", "COD cash is recovered through wallet deductions now, so nothing needs to be recorded here.")}</div>`;
 
     el.querySelectorAll("[data-kind]").forEach((b) => b.addEventListener("click", () => { kind = b.dataset.kind; paint(); }));
     el.querySelectorAll("[data-days]").forEach((b) => b.addEventListener("click", () => { days = Number(b.dataset.days); paint(); }));
@@ -145,17 +145,17 @@ Dash.register("admin", { id: "finance", label: "Money & payouts", icon: "bi-bank
           <div class="row g-2 small text-center mb-2">
             ${[["Total collected", t.collected], ["Food money", t.food], ["Delivery fees", t.delivery_fees], ["Vendor earnings", t.vendor_earnings],
                ["Rider earns (gross)", t.rider_gross], ["Platform cut", t.rider_commission], ["Rider keeps", t.rider_net],
-               ["Should hand in", t.to_remit], ["Handed in", t.remitted], ["Still holding", t.outstanding]]
-              .map(([l, v]) => `<div class="col"><div class="meta">${l}</div><div class="fw-semibold ${l === "Still holding" && v > 0 ? "text-danger" : ""}">${App.money(v)}</div></div>`).join("")}
+               ["Owes you", t.to_remit], ["Still being deducted", t.outstanding]]
+              .map(([l, v]) => `<div class="col"><div class="meta">${l}</div><div class="fw-semibold ${l === "Still being deducted" && v > 0 ? "text-danger" : ""}">${App.money(v)}</div></div>`).join("")}
           </div>
           <h3 class="h6">Cash orders</h3>
-          ${d.orders.length ? `<div class="table-wrap"><table class="table table-sm"><thead><tr><th>Order</th><th>Status</th><th class="text-end">Collected</th><th class="text-end">Food</th><th class="text-end">Delivery fee</th><th class="text-end">Vendor earns</th><th class="text-end">Rider earns</th><th class="text-end">Platform cut</th><th class="text-end">Rider keeps</th><th class="text-end">Should hand in</th></tr></thead>
+          ${d.orders.length ? `<div class="table-wrap"><table class="table table-sm"><thead><tr><th>Order</th><th>Status</th><th class="text-end">Collected</th><th class="text-end">Food</th><th class="text-end">Delivery fee</th><th class="text-end">Vendor earns</th><th class="text-end">Rider earns</th><th class="text-end">Platform cut</th><th class="text-end">Rider keeps</th><th class="text-end">Owes you</th></tr></thead>
             <tbody>${d.orders.map((o) => `<tr><td class="small">${App.esc(o.code)}</td><td class="small">${App.esc((o.status || "").toLowerCase().replace(/_/g, " "))}</td>
               <td class="text-end">${App.money(o.collected)}</td><td class="text-end">${App.money(o.food)}</td><td class="text-end">${App.money(o.delivery_fee)}</td>
               <td class="text-end">${App.money(o.vendor_earnings)}</td><td class="text-end">${App.money(o.rider_gross)}</td><td class="text-end">${App.money(o.rider_commission)}</td>
               <td class="text-end">${App.money(o.rider_net)}</td><td class="text-end fw-semibold">${App.money(o.to_remit)}</td></tr>`).join("")}</tbody></table></div>`
             : `<div class="meta mb-2">No completed cash orders.</div>`}
-          <h3 class="h6 mt-3">Cash handed in</h3>
+          <h3 class="h6 mt-3">Past cash hand-ins</h3>
           ${d.remittances.length ? `<div class="table-wrap"><table class="table table-sm"><thead><tr><th>When</th><th class="text-end">Amount</th><th>Reference</th><th>Note</th></tr></thead>
             <tbody>${d.remittances.map((r) => `<tr><td class="small">${App.fmtDate(r.created_at)}</td><td class="text-end">${App.money(r.amount)}</td>
               <td class="small text-break">${App.esc(r.reference)}</td><td class="small">${App.esc(r.note || "")}</td></tr>`).join("")}</tbody></table></div>`

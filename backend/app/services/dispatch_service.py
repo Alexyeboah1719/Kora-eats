@@ -16,7 +16,7 @@ from app.models.catalog import ApprovalStatus
 from app.models.orders import FulfillmentType, Order, OrderStatus as S
 from app.models.riders import Delivery, DeliveryRider, RiderDecline
 from app.services import quote_service
-from app.services.rider_service import ACTIVE_STATUSES, MAX_ACTIVE, earning_for
+from app.services.rider_service import ACTIVE_STATUSES, MAX_ACTIVE, cod_block_reason, earning_for
 
 STALE_MINUTES = 10          # a GPS position older than this is flagged (and counts against the rider)
 URGENT_WAIT_MINUTES = 10    # food that has waited this long for a rider is urgent
@@ -138,6 +138,8 @@ def recommend(db: Session, order: Order, limit: int = 3, now: datetime | None = 
     riders = eligible_riders(db)
     actives = _active_by_rider(db, [r.id for r in riders])
     plans = [p for r in riders if (p := evaluate(r, order, actives[r.id], now))]
+    if order.payment_mode == "COD":
+        plans = [p for p in plans if cod_block_reason(db, p.rider, order) is None]
     return sorted(plans, key=lambda p: -p.score)[:limit]
 
 
@@ -234,6 +236,10 @@ def assign_by_admin(db: Session, admin_id, order_id: int, rider: DeliveryRider, 
         raise api_error(409, "already_taken", "This order isn't waiting for a rider.")
     if not force and len(_active_by_rider(db, [rider.id])[rider.id]) >= MAX_ACTIVE:
         raise api_error(409, "rider_busy", f"That rider already has {MAX_ACTIVE} deliveries. Choose another rider or confirm to override.")
+    if not force and o.payment_mode == "COD":
+        why = cod_block_reason(db, rider, o)
+        if why:
+            raise api_error(409, "cod_limit", why)
     db.add(Delivery(order_id=o.id, rider_id=rider.id, rider_earning=rider_service.earning_for(o)))
     order_service.change_status(db, o, S.RIDER_ASSIGNED, "admin", admin_id, f"Assigned to {rider.user.profile.full_name} by dispatch", background)
     return o

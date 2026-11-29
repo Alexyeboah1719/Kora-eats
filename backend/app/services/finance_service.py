@@ -41,14 +41,15 @@ SETTLED_STATUSES = (SettlementStatus.SETTLED, SettlementStatus.PARTIALLY_SETTLED
 # Providers whose money actually went through Paystack (the dev simulator stands in for
 # it in tests and is refused in production by config).
 PAYSTACK_PROVIDERS = ("paystack", "dev")
-# COD cash collected by RIDERS is recorded as provider='cash' payments. It never touched
-# Paystack, but the rider owes it back - so it counts toward what can be paid out once
-# collected, and a settlement/remittance covers it once the admin holds it.
-# Cash collected by VENDORS at pickup is provider='vendor_cash': an accounting record
-# only. The vendor keeps the food money and owes just the commission, so it is never
-# settleable and never counts as platform funds.
+# COD cash collected by RIDERS is recorded as provider='cash' payments for accounting
+# only. It never touched Paystack and is never handed in: the rider keeps it and the
+# platform recovers its share through the rider's wallet (a negative balance repaid by
+# future earnings). So COD payments are NOT settleable and never count as platform
+# funds - they stay fully separate from the Paystack money.
+# Cash collected by VENDORS at pickup is provider='vendor_cash': same story - the
+# vendor keeps the food money and owes just the commission as a wallet debt.
 CASH_PROVIDER = "cash"
-SETTLEABLE_PROVIDERS = PAYSTACK_PROVIDERS + (CASH_PROVIDER,)
+SETTLEABLE_PROVIDERS = PAYSTACK_PROVIDERS
 
 
 def _settleable():
@@ -131,13 +132,11 @@ def committed_obligations(db: Session, exclude_withdrawal_id: int | None = None,
 
 
 def cash_in_circulation(db: Session) -> Decimal:
-    """COD cash verified as collected but not yet covered by a recorded settlement.
-    The vendor/rider physically holds it, but the platform can direct them to hand it
-    over - so it counts as money available for payouts and refunds."""
-    covered = select(SettlementTransaction.payment_id)
-    return Decimal(db.scalar(select(func.coalesce(func.sum(Payment.amount), 0)).where(
-        Payment.provider == CASH_PROVIDER, Payment.status == PaymentStatus.SUCCESS,
-        Payment.deleted_at.is_(None), Payment.id.not_in(covered))) or 0)
+    """COD cash riders are still holding, i.e. the unrecovered wallet debt across all
+    rider accounts (cash_in_hand = a negative wallet total). Informational only: this
+    money is recovered through future earnings, never handed over, so it is NOT part
+    of available_for_payouts."""
+    return q(sum(Decimal(str(r["cash_in_hand"])) for r in rider_cash(db)))
 
 
 def unsettled_paystack(db: Session) -> Decimal:
@@ -167,18 +166,17 @@ def available_for_payouts(db: Session, exclude_withdrawal_id: int | None = None,
                           settled_only: bool = False) -> Decimal:
     """What the admin may safely pay out by hand right now.
 
-    settlements received + admin-attested adjustments + (unless settled_only) COD cash
-    still in circulation - already paid out - already committed. Pending/unreconciled
-    Paystack settlements are NOT counted: they have not arrived in the external account,
-    and neither has unsettled Paystack money (it is still with the provider).
-    `settled_only=True` is used at the moment money actually leaves: only recorded
-    settlements and admin adjustments count then - cash must be recorded as received first.
+    settlements received + admin-attested adjustments - already paid out - already
+    committed. COD cash is never counted: riders/vendors keep it and repay through
+    wallet deductions, so it only becomes platform money when it arrives via a
+    Paystack settlement. Pending/unreconciled Paystack settlements are NOT counted:
+    they have not arrived in the external account, and neither has unsettled Paystack
+    money (it is still with the provider). `settled_only` is kept for callers that
+    only count money already recorded as received.
     Unsettled Paystack collections are always subtracted: they are still with the provider
     and already owed to the wallets they created.
     """
     base = settlements_received(db) + admin_adjustments(db)
-    if not settled_only:
-        base += cash_in_circulation(db)
     return q(base - payouts_paid(db) - manual_refunds_paid(db)
             - committed_obligations(db, exclude_withdrawal_id, exclude_refund_id)["total"]
             - unsettled_paystack(db))
@@ -409,7 +407,7 @@ def rider_cash_detail(db: Session, rider_id: int) -> dict | None:
               "rider_net": float(sum((Decimal(str(kept.get(o.id) or 0)) for o in orders), Decimal("0"))),
               "to_remit": float(sum((o.total - (kept.get(o.id) or Decimal("0")) for o in orders), Decimal("0"))),
               "remitted": float(remitted),
-              "outstanding": float(max(Decimal("0"), sum((o.total - (kept.get(o.id) or Decimal("0")) for o in orders), Decimal("0")) - remitted))}
+              "outstanding": float(cash)}
     totals["rider_commission"] = round(totals["rider_gross"] - totals["rider_net"], 2)
     return {"rider_id": rider_id, "name": r.user.profile.full_name if r.user and r.user.profile else "?",
             "totals": totals, "orders": rows, "remittances": remits}
@@ -680,7 +678,7 @@ def _summary_rows(db: Session, days: int) -> list[list]:
     comm = _platform_commission(db)
     comm_p = _platform_commission_since(db, since)
     debts = commission_debts(db)
-    rider_out = sum(r["to_remit"] - r["remitted_recorded"] for r in rider_cash(db))
+    rider_out = sum(Decimal(str(r["cash_in_hand"])) for r in rider_cash(db))
 
     def row(metric, period_fn, all_fn):
         return [metric, float(period_fn()), float(all_fn())]
@@ -834,7 +832,7 @@ def _cod_rows(db: Session) -> list[list]:
     for r in rider_cash(db):
         rows.append([r["name"], float(r["cash_in_hand"]), float(r["collected"]), float(r["food_collected"]),
                      float(r["delivery_fees"]), float(r["rider_net_kept"]), float(r["to_remit"]),
-                     float(r["remitted_recorded"]), round(float(r["to_remit"]) - float(r["remitted_recorded"]), 2)])
+                     float(r["remitted_recorded"]), float(r["cash_in_hand"])])
     return rows
 
 
@@ -938,45 +936,3 @@ def report_xlsx(db: Session, kind: str, days: int = 30, group: str = "day") -> b
     bio = io.BytesIO()
     wb.save(bio)
     return bio.getvalue()
-
-
-# ------------------------------------------------------------------ cash remittances (manual COD settlement)
-def record_cash_remittance(db: Session, rider: DeliveryRider, amount: Decimal, reference: str,
-                           admin_id, note: str | None = None, method: str = "MANUAL") -> CashRemittance:
-    """Cash a rider handed over outside Paystack (physical MoMo / cash drop-off).
-
-    Recording one settles the rider's COD_CASH_COLLECTED ledger entries through the same
-    commission logic as a Paystack remittance - the only difference is no online payment.
-    `method` is MANUAL when an admin records it on the rider's behalf, SELF when the rider
-    declares the hand-in themselves."""
-    from app.services import payout_service as ps, wallet_service as ws2
-    amount = q(amount)
-    if amount <= 0:
-        raise api_error(422, "bad_amount", "Enter the amount received.")
-    reference = (reference or "").strip()
-    if not reference:
-        raise api_error(422, "bad_reference", "Enter a reference for this remittance (e.g. the MoMo transaction ID).")
-    if db.scalar(select(CashRemittance.id).where(CashRemittance.reference == reference)):
-        raise api_error(409, "duplicate", "A remittance with that reference was already recorded.")
-    acct = ws2.rider_account(db, rider.id)
-    cash = ws2.balances(db, acct.id)["cash_in_hand"]
-    if amount > cash:
-        raise api_error(409, "too_much", f"{rider.user.profile.full_name} only owes {cedis(cash)} in unremitted COD cash.")
-    # apply the normal COD settlement: COD_REMITTANCE + commission split, exactly like a Paystack remittance
-    total, _net = ws2.process_cod_remittance(db, rider.id, amount, reference)
-    rem = CashRemittance(rider_id=rider.id, amount=total or amount, reference=reference[:60], method=method,
-                         note=(note or "")[:200] or None, recorded_by=admin_id)
-    db.add(rem)
-    db.flush()
-    audit_service.record(db, "cash_remittance_recorded", admin_id,
-                         detail=f"rider={rider.id} amount={total or amount} ref={reference[:40]}")
-    if rider.user_id:
-        if method == "SELF":
-            body = (f"You recorded handing in {cedis(total or amount)} (ref {reference[:30]}). "
-                    "Our team will confirm it arrived; your COD balance is updated.")
-        else:
-            body = (f"We recorded your remittance of {cedis(total or amount)} (ref {reference[:30]}). "
-                    "Your COD balance has been updated.")
-        ns.notify(db, rider.user_id, "cash_remittance", "Cash remittance recorded", body,
-                  "/rider/dashboard.html#wallet")
-    return rem

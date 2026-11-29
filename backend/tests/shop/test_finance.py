@@ -264,9 +264,10 @@ def test_cod_delivery_cash_is_platform_reclaimable(shopper, world, vendor_user, 
 
     p = db.scalar(select(Payment).where(Payment.order_id == o["id"]))
     assert p is not None and p.provider == "cash" and p.amount == D(str(o["total"]))
-    assert fs.cash_in_circulation(db) == D(str(o["total"]))
-    # it is settleable: the admin's next settlement/remittance can cover it
-    assert fs.expected_unsettled(db)["amount"] == D(str(o["total"]))
+    # the rider keeps the cash: the platform's share (GH₵91) sits as a wallet debt being
+    # recovered from future earnings - it is NOT Paystack money and never settles
+    assert fs.cash_in_circulation(db) == pytest.approx(91.0)
+    assert fs.expected_unsettled(db)["amount"] == 0
 
     # the reconciliation desk breaks the cash down exactly as the spec requires
     desk = admin.get(f"/api/admin/finance/rider-cash/{_r.id}")
@@ -285,10 +286,10 @@ def test_cod_delivery_cash_is_platform_reclaimable(shopper, world, vendor_user, 
     assert cash and cash[0]["to_remit"] == pytest.approx(91.0) and cash[0]["food_collected"] == pytest.approx(90.0)
 
 
-def test_rider_records_their_own_cod_remittance(shopper, world, vendor_user, login, make_rider, admin, db, manual):
-    """COD cash is recorded automatically: the rider declares the hand-in themselves,
-    it settles the ledger (kept separate from Paystack money), and the admin never
-    has to type it in."""
+def test_rider_cod_cash_is_deducted_from_earnings(shopper, world, vendor_user, login, make_rider, admin, db, manual):
+    """COD cash is recorded automatically and NEVER handed in: the rider keeps it, the
+    wallet goes negative by everything they took from the customer (minus their keep),
+    and future earnings clear the debt. There is no remittance endpoint at all."""
     vendor = login(vendor_user)
     rider_user, rider = make_rider()
     login(rider_user).post("/api/rider/location", json={"lat": 5.5575, "lng": -0.1825})
@@ -302,47 +303,73 @@ def test_rider_records_their_own_cod_remittance(shopper, world, vendor_user, log
     for step in ("pickup", "out-for-delivery", "arrived", "delivered"):
         assert rc.post(f"/api/rider/deliveries/{o['id']}/{step}").status_code == 200, step
 
-    # the wallet already knows the rider holds GH₵91 of platform cash (95 collected - 4 keep)
+    # the wallet shows the cash they hold AND that it's being deducted from earnings
+    # (95 collected - 4 keep = 91 owed back to the platform)
     w = rc.get("/api/rider/wallet").json()
     assert w["balance"]["cash_in_hand"] == pytest.approx(91.0)
     assert w["balance"]["total"] == pytest.approx(-91.0)
-
-    # the rider declares the hand-in - no admin involved
-    r = rc.post("/api/rider/wallet/cash-remittance", json={"amount": 91.0, "reference": "MM-TXN-001"})
-    assert r.status_code == 201, r.text
-    rem = db.scalar(select(CashRemittance).where(CashRemittance.reference == "MM-TXN-001"))
-    assert rem is not None and rem.method == "SELF" and rem.amount == D("91.00")
-
-    # ledger settled: nothing left in hand, nothing owed either way
-    w = rc.get("/api/rider/wallet").json()
-    assert w["balance"]["cash_in_hand"] == pytest.approx(0.0)
-    assert w["balance"]["total"] == pytest.approx(0.0)
+    assert w["owed_to_platform"] == pytest.approx(91.0)
+    assert w["eligibility"]["can_withdraw"] is False or w["balance"]["withdrawable"] == 0.0
     desk = admin.get(f"/api/admin/finance/rider-cash/{rider.id}").json()
-    assert desk["totals"]["outstanding"] == pytest.approx(0.0)
+    assert desk["totals"]["outstanding"] == pytest.approx(91.0)
 
-    # can't hand in more than is owed, and vendors have no such endpoint
-    assert rc.post("/api/rider/wallet/cash-remittance", json={"amount": 5.0, "reference": "MM-TXN-002"}).status_code == 409
-    assert vendor.post("/api/vendor/wallet/cash-remittance", json={"amount": 1.0}).status_code in (404, 405)
-    # it is cash, not Paystack: no settlement was recorded for it
+    # there is no way to "hand in" cash anymore - not for riders, not for admins
+    assert rc.post("/api/rider/wallet/cash-remittance", json={"amount": 91.0}).status_code in (404, 405)
+    assert admin.post("/api/admin/finance/cash-remittances",
+                      json={"rider_id": rider.id, "amount": 91.0, "reference": "MM-TXN-003"}).status_code in (404, 405)
+    assert db.scalar(select(func.count(CashRemittance.id))) == 0
+    # and it is cash, not Paystack: no settlement was recorded for it
     assert db.scalar(select(func.count(PaystackSettlement.id))) == 0
 
-    # a second COD order: the admin endpoint still works for exceptional cases
-    # (e.g. the rider can't reach the app), but is no longer required
-    shopper.post("/api/cart/items", json={"menu_item_id": world.spicy.id, "quantity": 2})
-    o2 = shopper.post("/api/orders", json={"payment_mode": "COD", "address_id": shopper.address_id}).json()
-    for st in ("CONFIRMED", "PREPARING", "READY_FOR_PICKUP"):
-        assert vendor.post(f"/api/vendor/orders/{o2['id']}/status", json={"status": st}).status_code == 200
+    # future earnings clear the debt automatically: a GH₵200 online earning wipes it out
+    acct = ws.rider_account(db, rider.id)
+    db.add(LedgerEntry(account_id=acct.id, kind=K.DELIVERY_PAY, amount=D("200"),
+                       available_at=utcnow(), note="online delivery earnings"))
+    db.commit()
+    w = rc.get("/api/rider/wallet").json()
+    assert w["balance"]["cash_in_hand"] == pytest.approx(0.0)
+    assert w["balance"]["total"] == pytest.approx(109.0)
+
+
+def test_rider_cannot_take_cod_orders_past_the_cash_limit(shopper, world, vendor_user, login, make_rider, db, manual, monkeypatch):
+    """GH₵ cap on cash in hand: once the unrecovered COD debt plus pending COD orders would
+    exceed it, the rider can't accept (or be assigned) another cash order. The debt clears
+    automatically as earnings come in. Online orders are unaffected."""
+    monkeypatch.setattr(get_settings(), "cod_rider_max_cash_in_hand", 100)
+    vendor = login(vendor_user)
+    rider_user, _r = make_rider()
+    rc = login(rider_user)
+    rc.post("/api/rider/location", json={"lat": 5.5575, "lng": -0.1825})
+
+    def cod_delivery():
+        shopper.post("/api/cart/items", json={"menu_item_id": world.spicy.id, "quantity": 2})
+        o = shopper.post("/api/orders", json={"payment_mode": "COD", "address_id": shopper.address_id}).json()
+        for st in ("CONFIRMED", "PREPARING", "READY_FOR_PICKUP"):
+            assert vendor.post(f"/api/vendor/orders/{o['id']}/status", json={"status": st}).status_code == 200
+        return o
+
+    def run(o):
+        r = rc.post(f"/api/rider/deliveries/{o['id']}/accept")
+        assert r.status_code in (200, 409)                 # auto-dispatch may have assigned it already
+        for step in ("pickup", "out-for-delivery", "arrived", "delivered"):
+            assert rc.post(f"/api/rider/deliveries/{o['id']}/{step}").status_code == 200, step
+
+    run(cod_delivery())                                   # rider now holds GH₵91 of platform cash
+    o2 = cod_delivery()
     r = rc.post(f"/api/rider/deliveries/{o2['id']}/accept")
-    assert r.status_code in (200, 409)
-    for step in ("pickup", "out-for-delivery", "arrived", "delivered"):
-        assert rc.post(f"/api/rider/deliveries/{o2['id']}/{step}").status_code == 200, step
-    r = admin.post("/api/admin/finance/cash-remittances",
-                   json={"rider_id": rider.id, "amount": 91.0, "reference": "MM-TXN-003"})
-    assert r.status_code == 201, r.text
-    rem2 = db.scalar(select(CashRemittance).where(CashRemittance.reference == "MM-TXN-003"))
-    assert rem2.method == "MANUAL"
-    desk = admin.get(f"/api/admin/finance/rider-cash/{rider.id}").json()
-    assert desk["totals"]["outstanding"] == pytest.approx(0.0)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "cod_limit", r.text
+
+    # auto-dispatch skips the rider for COD orders too
+    from app.services import dispatch_service as dsp
+    order2 = db.get(Order, o2["id"])
+    assert all(p.rider.id != _r.id for p in dsp.recommend(db, order2))
+
+    # future earnings clear the debt and free the rider for COD orders again
+    acct = ws.rider_account(db, _r.id)
+    db.add(LedgerEntry(account_id=acct.id, kind=K.DELIVERY_PAY, amount=D("200"),
+                       available_at=utcnow(), note="future online earnings"))
+    db.commit()
+    assert rc.post(f"/api/rider/deliveries/{o2['id']}/accept").status_code == 200
 
 
 # ---------------------------------------------------------------- refunds
