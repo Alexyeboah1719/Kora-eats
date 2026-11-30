@@ -63,8 +63,15 @@
             <td class="small">${detail}</td><td class="text-end fw-semibold ${g.you_earn < 0 ? "text-danger" : ""}">${App.money(g.you_earn)}</td>
             <td class="small meta">${(g.warnings || []).map(App.esc).join(" ")}</td></tr>`;
         });
-        const upRows = (up && up.orders ? up.orders : []).map((o) => `<tr><td>${App.esc(o.code)}</td><td>${App.esc(App.STATUS_LABEL[o.order_status] || o.order_status)}</td>
-          <td class="text-end fw-semibold">${App.money(o.you_will_earn)}</td><td class="small meta">after ${App.esc(o.available_after || "completion")}</td></tr>`);
+        const upRows = (up && up.orders ? up.orders : []).map((o) => {
+          const cash = o.cod_owed != null ? `Collect ${App.money(o.cod_collected)} cash &middot; you keep ${App.money(o.earn)} &middot; owe ${App.money(o.cod_owed)} (deducted)`
+            : o.cod_debit != null ? `Collect ${App.money(o.cod_collected)} cash &middot; you keep ${App.money(o.cod_keep)} &middot; ${App.money(o.cod_debit)} deducted`
+            : o.cod_collected_by === "rider" ? "Rider collects the cash"
+            : o.payment_mode === "COD" ? "COD" : "";
+          return `<tr><td>${App.esc(o.code)}</td><td>${App.esc(App.STATUS_LABEL[o.order_status] || o.order_status)}</td>
+            <td class="small">${o.payment_mode === "COD" ? '<span class="status-pill warn">COD</span>' : "Paid"}${cash ? `<div class="meta">${cash}</div>` : ""}</td>
+            <td class="text-end fw-semibold ${o.you_will_earn < 0 ? "text-danger" : ""}">${App.money(o.you_will_earn)}</td><td class="small meta">after ${App.esc(o.available_after || "completion")}</td></tr>`;
+        });
         el.innerHTML = `
           <div class="stat-grid">${statCells.join("")}</div>
           ${(w.owed_to_platform || 0) > 0 ? `<div class="alert alert-warning py-2 small mb-2"><i class="bi bi-exclamation-triangle"></i> You owe KORA EATS <strong>${App.money(w.owed_to_platform)}</strong> — it's deducted automatically from your next earnings.</div>` : ""}
@@ -87,7 +94,7 @@
               <td>${x.status === "PENDING_ADMIN_REVIEW" ? `<button class="btn btn-sm btn-outline-danger" data-wd-cancel="${x.id}">Cancel</button>` : ""}</td></tr>`))
             : App.empty("bi-wallet2", "No withdrawals yet", "")}</div>
           ${upRows.length ? `<div class="chart-box mb-3"><h2 class="h6">Orders in progress — what you'll earn</h2>
-            ${Dash.table(["Order", "Status", "You'll earn", ""], upRows)}</div>` : ""}
+            ${Dash.table(["Order", "Status", "Payment", "Wallet effect", ""], upRows)}</div>` : ""}
           <div class="chart-box"><h2 class="h6">Earnings statement</h2>
             ${groups.length ? Dash.table(["When", "Order", "Status", "Breakdown", "Net", "Note"], groups) : App.empty("bi-journal-text", "Nothing here yet", "Your sales, deliveries and payouts will appear here.")}</div>`;
 

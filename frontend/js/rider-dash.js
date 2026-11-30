@@ -2,6 +2,10 @@
 (() => {
   const ACTIONS = { RIDER_ASSIGNED: ["pickup", "Picked up the order"], PICKED_UP: ["out-for-delivery", "Start delivery"], OUT_FOR_DELIVERY: ["delivered", "Mark delivered"], RIDER_ARRIVED: ["delivered", "Mark delivered"], ACCEPTED_RETURN: ["returned", "Handed back to vendor"] };
   const nav = (lat, lng) => `https://www.openstreetmap.org/directions?route=%3B${lat}%2C${lng}#map=16/${lat}/${lng}`;
+  const payPill = (d) => d.payment_mode === "COD"
+    ? (d.cod_collected_at ? '<span class="status-pill">COD — collected</span>' : '<span class="status-pill warn">COD — cash</span>')
+    : '<span class="status-pill">Paid online</span>';
+  const payLabel = (d) => d.payment_mode === "COD" ? (d.cod_collected_at ? "COD — collected" : "COD — not collected") : "Paid online";
   const smartLine = (d) => {
     const s = d.smart; if (!s) return d.priority && d.priority.urgent ? `<span class="status-pill bad me-1">${App.esc(d.priority.reason || "Urgent")}</span>` : "";
     return `${d.recommended ? '<span class="status-pill me-1"><i class="bi bi-stars"></i> Recommended for you</span>' : ""}${d.priority && d.priority.urgent ? `<span class="status-pill bad me-1">${App.esc(d.priority.reason || "Urgent")}</span>` : ""}
@@ -9,12 +13,13 @@
       ${s.batching ? `<div class="small text-success"><i class="bi bi-signpost-split"></i> Fits your route with order ${App.esc(s.batching.with_order)}: only about +${s.batching.detour_minutes} min</div>` : ""}
       ${s.stale_location ? '<div class="small text-warning"><i class="bi bi-geo-alt"></i> Your location is out of date. Keep this page open so estimates stay accurate.</div>' : ""}`;
   };
-  const card = (d, mode) => `<div class="panel mb-2"><div class="d-flex justify-content-between flex-wrap gap-1"><strong>${App.esc(d.code)}</strong>${App.statusPill(d.status)}</div>${mode === "available" ? smartLine(d) : ""}
+  const card = (d, mode) => `<div class="panel mb-2"><div class="d-flex justify-content-between flex-wrap gap-1"><strong>${App.esc(d.code)}</strong><span>${App.statusPill(d.status)} ${payPill(d)}</span></div>${mode === "available" ? smartLine(d) : ""}
     <div class="row g-2 my-1"><div class="col-sm-6"><div class="meta">Pick up</div><strong>${App.esc(d.vendor.name)}</strong><div class="meta">${App.esc(d.vendor.address)}${d.vendor.phone ? " &middot; " + App.esc(d.vendor.phone) : ""}</div>
         <a class="small" href="${nav(d.vendor.lat, d.vendor.lng)}" target="_blank" rel="noopener">Directions</a></div>
       <div class="col-sm-6"><div class="meta">Deliver to</div><strong>${App.esc(d.customer.address)}</strong>${mode === "active" ? `<div class="meta"><i class="bi bi-telephone"></i> <a href="tel:${App.esc(d.customer.phone)}">${App.esc(d.customer.phone)}</a>${d.customer.notes ? " &middot; " + App.esc(d.customer.notes) : ""}</div>` : ""}
         <a class="small" href="${nav(d.customer.lat, d.customer.lng)}" target="_blank" rel="noopener">Directions</a></div></div>
     <div class="d-flex justify-content-between align-items-center flex-wrap gap-2"><span class="meta">${d.item_count} item(s) &middot; ${d.trip_km} km trip${d.pickup_km != null ? " &middot; " + d.pickup_km + " km to pickup" : ""}</span><strong class="text-success">Earn ${App.money(d.earning)}</strong></div>
+    ${d.payment_mode === "COD" && d.cod ? `<div class="small mt-1"><i class="bi bi-cash"></i> <strong>COD${d.cod_collected_at ? " (cash collected)" : ""}:</strong> ${d.cod_collected_at ? "you collected" : "collect"} <strong>${App.money(d.cod.collected)}</strong> cash from the customer. You keep <strong>${App.money(d.cod.keep)}</strong>; <strong>${App.money(d.cod.platform_debit)}</strong> ${d.cod_collected_at ? "was" : "is"} deducted from your wallet earnings automatically (covers the food money + KORA EATS cut).</div>` : ""}
     ${d.status === "RETURNED" ? `<div class="meta mt-1 text-warning"><i class="bi bi-arrow-counterclockwise"></i> Returning to the vendor — waiting for them to accept the return.</div>` : ""}
     ${d.status === "ACCEPTED_RETURN" ? `<div class="meta mt-1"><i class="bi bi-arrow-counterclockwise"></i> The vendor accepted — bring the food back, then tap "Handed back to vendor" once you've given it to them.</div>` : ""}
     ${d.wait_until ? `<div class="meta mt-1"><i class="bi bi-hourglass-split"></i> Waiting for the customer${d.wait_minutes ? ` (up to ${d.wait_minutes} min)` : ""} — <span class="wait-cd" data-until="${d.wait_until}"></span> left</div>` : ""}
@@ -110,13 +115,13 @@
 
   Dash.register("rider", { id: "history", label: "History", icon: "bi-clock-history", async render(el) {
     const list = await App.call("/rider/deliveries", { params: { view: "history" } }); if (!list) return;
-    el.innerHTML = list.length ? Dash.table(["Order", "Status", "From", "To", "Earned"], list.map((d) => `<tr><td>${App.esc(d.code)}</td><td>${App.statusPill(d.status)}</td><td>${App.esc(d.vendor.name)}</td><td>${App.esc(d.customer.address)}</td><td>${App.money(d.earning)}</td></tr>`)) : App.empty("bi-clock-history", "No completed deliveries yet", "");
+    el.innerHTML = list.length ? Dash.table(["Order", "Payment", "Status", "From", "To", "Earned"], list.map((d) => `<tr><td>${App.esc(d.code)}</td><td>${payLabel(d)}</td><td>${App.statusPill(d.status)}</td><td>${App.esc(d.vendor.name)}</td><td>${App.esc(d.customer.address)}</td><td>${App.money(d.earning)}</td></tr>`)) : App.empty("bi-clock-history", "No completed deliveries yet", "");
   } });
 
   Dash.register("rider", { id: "earnings", label: "Earnings", icon: "bi-cash-coin", async render(el) {
     const e = await App.call("/rider/earnings"); if (!e) return;
     el.innerHTML = `<div class="stat-grid">${Dash.stat(App.money(e.today), "Today")}${Dash.stat(App.money(e.this_week), "This week")}${Dash.stat(App.money(e.all_time), "All time")}${Dash.stat(e.deliveries, "Deliveries")}</div>
-      ${e.recent.length ? Dash.table(["Order #", "Earned", "When"], e.recent.map((r) => `<tr><td>${r.order_id}</td><td>${App.money(r.earning)}</td><td>${App.fmtDate(r.at)}</td></tr>`)) : App.empty("bi-cash-coin", "No earnings yet", "Complete a delivery to start earning.")}
+      ${e.recent.length ? Dash.table(["Order", "Payment", "Earned", "When"], e.recent.map((r) => `<tr><td>${App.esc(r.code || r.order_id)}</td><td>${r.payment_mode === "COD" ? (r.cod_collected ? "COD — collected" : "COD — not collected") : "Paid online"}</td><td>${App.money(r.earning)}</td><td>${App.fmtDate(r.at)}</td></tr>`)) : App.empty("bi-cash-coin", "No earnings yet", "Complete a delivery to start earning.")}
       <p class="meta mt-2">Payouts are handled by KORA EATS. Earnings shown are your share of each delivery fee.</p>`;
   } });
 

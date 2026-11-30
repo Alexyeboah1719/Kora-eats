@@ -201,10 +201,18 @@ def upcoming(db: Session, vendor_id: int = None, rider_id: int = None) -> list:
         for o in orders:
             e = economics(o, Decimal(str(vendor_pct)), 0, rider_involved=False)
             net = e.vendor_net
-            if getattr(o, "payment_mode", "ONLINE") == "COD" and o.fulfillment_type == FulfillmentType.PICKUP:
-                net = q(net - o.total)      # vendor keeps the cash; the wallet will show minus the commission owed
-            out.append({"order_id": o.id, "code": o.code, "order_status": o.status.value,
-                        "you_will_earn": float(net), "available_after": "delivery"})
+            row = {"order_id": o.id, "code": o.code, "order_status": o.status.value,
+                   "payment_mode": getattr(o, "payment_mode", "ONLINE"), "earn": float(e.vendor_net),
+                   "cod_collected": None, "cod_owed": None, "cod_collected_by": None,
+                   "you_will_earn": float(net), "available_after": "delivery"}
+            if getattr(o, "payment_mode", "ONLINE") == "COD":
+                if o.fulfillment_type == FulfillmentType.PICKUP:
+                    row["cod_collected"] = float(o.total)                     # vendor collects the cash at handover
+                    row["cod_owed"] = float(q(o.total - e.vendor_net))        # commission owed, taken from the wallet
+                    row["you_will_earn"] = float(q(net - o.total))            # wallet effect: minus the amount owed
+                else:
+                    row["cod_collected_by"] = "rider"
+            out.append(row)
         return out
     if rider_id:
         rows = db.execute(select(Order).join(_D, _D.order_id == Order.id).where(_D.rider_id == rider_id, Order.status.in_(in_progress),
@@ -214,8 +222,16 @@ def upcoming(db: Session, vendor_id: int = None, rider_id: int = None) -> list:
         out = []
         for (o,) in rows:
             e = economics(o, Decimal("0"), rider_keep, rider_involved=True)
-            out.append({"order_id": o.id, "code": o.code, "order_status": o.status.value,
-                        "you_will_earn": float(e.rider_net), "available_after": "delivery"})
+            row = {"order_id": o.id, "code": o.code, "order_status": o.status.value,
+                   "payment_mode": getattr(o, "payment_mode", "ONLINE"), "earn": float(e.rider_net),
+                   "cod_collected": None, "cod_keep": None, "cod_debit": None,
+                   "you_will_earn": float(e.rider_net), "available_after": "delivery"}
+            if getattr(o, "payment_mode", "ONLINE") == "COD":
+                row["cod_collected"] = float(o.total)                       # rider collects the whole total in cash
+                row["cod_keep"] = float(e.rider_net)
+                row["cod_debit"] = float(q(o.total - e.rider_net))          # everything except their share, from the wallet
+                row["you_will_earn"] = float(q(e.rider_net - o.total))
+            out.append(row)
         return out
     return []
 

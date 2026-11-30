@@ -52,11 +52,21 @@ def cod_block_reason(db: Session, rider: DeliveryRider, order: Order) -> str | N
     return None
 
 
+def _cod_money(o: Order, keep: Decimal) -> dict:
+    """COD cash breakdown for the rider: they collect the whole order total in cash, keep
+    their delivery share, and the rest is recovered automatically from wallet earnings."""
+    return {"collected": float(o.total), "keep": float(keep), "platform_debit": float(money(o.total - keep))}
+
+
 def rider_view(db: Session, o: Order, d: Delivery | None = None) -> dict:
     """What a rider needs to see: where to pick up, where to deliver, what they earn."""
+    keep = d.rider_earning if d and d.rider_earning else earning_for(o)
     return {
         "order_id": o.id, "code": o.code, "status": o.status.value, "total": float(o.total),
-        "earning": float(d.rider_earning if d and d.rider_earning else earning_for(o)),
+        "earning": float(keep),
+        "payment_mode": o.payment_mode,
+        "cod": _cod_money(o, keep) if o.payment_mode == "COD" else None,
+        "cod_collected_at": o.cod_collected_at.isoformat() if o.cod_collected_at else None,
         "item_count": sum(i.quantity for i in o.items),
         "vendor": {"name": o.vendor.name, "phone": o.vendor.phone, "address": o.vendor.address_text,
                    "lat": o.vendor.latitude, "lng": o.vendor.longitude},
@@ -256,21 +266,24 @@ def earnings(db: Session, rider: DeliveryRider) -> dict:
     now = utcnow()
     # Delivered orders AND returns that were settled (the platform paid the rider's share anyway).
     from sqlalchemy import or_
-    done = (select(Delivery).join(Order, Order.id == Delivery.order_id)
+    done = (select(Delivery, Order).join(Order, Order.id == Delivery.order_id)
             .where(Delivery.rider_id == rider.id,
                    or_(Delivery.delivered_at.is_not(None), Delivery.returned_at.is_not(None),
                        Order.status.in_([S.RETURNED_TO_VENDOR, S.RETURN_DECLINED]))))
-    rows = db.scalars(done.order_by(Delivery.id.desc())).unique().all()
+    rows = db.execute(done.order_by(Delivery.id.desc())).unique().all()
 
     def stamp(d: Delivery):
         return d.delivered_at or d.returned_at
 
     def total(since: datetime | None) -> float:
-        return float(sum((d.rider_earning for d in rows if since is None or (stamp(d) and stamp(d) >= since)), Decimal("0")))
+        return float(sum((d.rider_earning for d, _ in rows if since is None or (stamp(d) and stamp(d) >= since)), Decimal("0")))
     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
     week_start = midnight - timedelta(days=midnight.weekday())
     return {"today": total(midnight), "this_week": total(week_start), "all_time": total(None), "deliveries": len(rows),
-            "recent": [{"order_id": d.order_id, "earning": float(d.rider_earning), "at": stamp(d).isoformat() if stamp(d) else None} for d in rows[:30]]}
+            "recent": [{"order_id": d.order_id, "code": o.code, "payment_mode": o.payment_mode,
+                        "cod_collected": o.cod_collected_at is not None,
+                        "earning": float(d.rider_earning), "at": stamp(d).isoformat() if stamp(d) else None}
+                       for d, o in rows[:30]]}
 
 
 @order_service.register_serializer

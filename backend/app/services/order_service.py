@@ -215,6 +215,22 @@ def register_serializer(fn: Callable[[Session, Order], dict]) -> Callable:
     return fn
 
 
+def _vendor_money(o: Order) -> dict:
+    """What the vendor earns from this order and, for COD pickup, the exact cash they collect
+    versus what they owe KORA EATS (recovered automatically from wallet earnings)."""
+    from app.services.wallet_service import economics, q, rates
+    vendor_pct, rider_keep = rates()
+    net = economics(o, Decimal(str(vendor_pct)), rider_keep, rider_involved=False).vendor_net
+    out = {"earn": float(net), "cod_collected": None, "cod_owed": None, "cod_collected_by": None}
+    if getattr(o, "payment_mode", "ONLINE") == "COD":
+        if o.fulfillment_type == FulfillmentType.PICKUP:
+            out["cod_collected"] = float(o.total)
+            out["cod_owed"] = float(q(o.total - net))
+        else:
+            out["cod_collected_by"] = "rider"          # the rider collects the cash, not the vendor
+    return out
+
+
 def order_out(db: Session, o: Order, for_vendor: bool = False) -> dict:
     out = {
         "id": o.id, "code": o.code, "status": o.status.value,
@@ -232,6 +248,7 @@ def order_out(db: Session, o: Order, for_vendor: bool = False) -> dict:
         "delivered_at": o.delivered_at.isoformat() if o.delivered_at else None,
         "history": [{"status": h.to_status.value, "at": h.created_at.isoformat(), "note": h.note} for h in o.history],
         "payment_mode": o.payment_mode,
+        "cod_collected_at": o.cod_collected_at.isoformat() if o.cod_collected_at else None,
         "can_cancel": o.status in (S.PENDING_PAYMENT, S.PAYMENT_FAILED, S.PLACED),
         "can_pay": o.status in (S.PENDING_PAYMENT, S.PAYMENT_FAILED) and o.payment_mode != "COD",
         "refund_required": o.status == S.CANCELLED and o.paid_at is not None,
@@ -244,6 +261,8 @@ def order_out(db: Session, o: Order, for_vendor: bool = False) -> dict:
                                                        * Decimal(str(get_settings().no_show_refund_percent)) / Decimal("100"))))
         if o.return_outcome == "FOOD_REFUND" else None,
     }
+    if for_vendor:
+        out["vendor_money"] = _vendor_money(o)
     for fn in _serializers:
         out.update(fn(db, o))
     return out
