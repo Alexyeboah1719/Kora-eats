@@ -39,11 +39,9 @@
   <div class="kb-bar"><span></span></div>
 </div>
 <script>
-(function(){var b=document.getElementById("kora-boot");if(!b)return;var done=false;
-function hide(){if(done)return;done=true;b.classList.add("kb-hide");setTimeout(function(){b.parentNode&&b.parentNode.removeChild(b)},550)}
-function arm(){setTimeout(hide,2600)}
-if(document.readyState==="complete"){arm()}else{window.addEventListener("load",arm,{once:true})}
-setTimeout(hide,12000)})();
+(function(){var b=document.getElementById("kora-boot");if(!b)return;
+try{if(sessionStorage.getItem("kora.boot")){b.parentNode.removeChild(b);return}sessionStorage.setItem("kora.boot","1")}catch(e){}
+setTimeout(function(){b.classList.add("kb-hide");setTimeout(function(){b.parentNode&&b.parentNode.removeChild(b)},550)},3500)})();
 </script>
 
   <div id="dash-root"></div>
