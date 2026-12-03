@@ -30,7 +30,7 @@ const AuthApi = (() => {
     verifyOtp: (b) => post("/verify-otp", b),
     resendOtp: (b) => post("/resend-otp", b),
     login: (b) => post("/login", b),
-    google: (credential, turnstileToken) => post("/google", { credential, turnstile_token: turnstileToken || null }),
+    google: (credential, turnstileToken, extra) => post("/google", { credential, turnstile_token: turnstileToken || null, ...(extra || {}) }),
     logout: () => post("/logout"),
     forgotPassword: (b) => post("/forgot-password", b),
     resetPassword: (b) => post("/reset-password", b),
@@ -109,8 +109,10 @@ const AuthUI = (() => {
   const turnstileToken = () => (tsWidget !== null && window.turnstile ? window.turnstile.getResponse(tsWidget) || null : null);
   const resetTurnstile = () => { if (tsWidget !== null && window.turnstile) window.turnstile.reset(tsWidget); };
 
-  /** Renders the Google button, or an honest note when no client ID is configured. */
-  async function initGoogle() {
+  /** Renders the Google button, or an honest note when no client ID is configured.
+      acceptCheck (optional): pages that create accounts pass a function returning true only
+      when the user ticked "I accept the Terms" — Google sign-up is blocked until then. */
+  async function initGoogle(acceptCheck) {
     const box = document.getElementById("google-btn");
     const note = document.getElementById("google-note");
     if (!box) return;
@@ -129,7 +131,8 @@ const AuthUI = (() => {
     google.accounts.id.initialize({
       client_id: clientId,
       callback: async (resp) => {
-        const r = await AuthApi.google(resp.credential, turnstileToken());
+        if (acceptCheck && !acceptCheck()) { showAlert("Please read and accept the Terms and Conditions first."); return; }
+        const r = await AuthApi.google(resp.credential, turnstileToken(), acceptCheck ? { accept_terms: true } : {});
         if (!r.ok) resetTurnstile();
         r.ok ? goToSuccess() : showAlert(AuthApi.errorMessage(r));
       },

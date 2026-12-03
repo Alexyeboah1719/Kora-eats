@@ -30,6 +30,7 @@ class RegisterRequest(BaseModel):
     phone: GhanaPhone
     password: Password
     confirm_password: str
+    accept_terms: bool = False
     turnstile_token: str | None = Field(default=None, max_length=2048)
 
     @model_validator(mode="after")
@@ -56,6 +57,7 @@ class LoginRequest(BaseModel):
 
 class GoogleLoginRequest(BaseModel):
     credential: str = Field(min_length=10)
+    accept_terms: bool = False
     turnstile_token: str | None = Field(default=None, max_length=2048)
 
 

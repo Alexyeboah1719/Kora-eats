@@ -71,7 +71,7 @@ def login(data: s.LoginRequest, request: Request, response: Response,
 @router.post("/google", response_model=s.AuthResponse, dependencies=[Depends(rate_limit("google", 20, 300))])
 def google(data: s.GoogleLoginRequest, request: Request, response: Response, db: Session = Depends(get_db)):
     turnstile.require(data.turnstile_token, _ip(request))
-    return _login_response(svc.google_login(db, data.credential, _ip(request), _ua(request)), response)
+    return _login_response(svc.google_login(db, data.credential, _ip(request), _ua(request), data.accept_terms), response)
 
 
 @router.post("/refresh", response_model=s.AuthResponse, dependencies=[Depends(rate_limit("refresh", 60, 300))])

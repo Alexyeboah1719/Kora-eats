@@ -31,11 +31,7 @@
   <div class="kb-tag">Good food, close to you</div>
   <div class="kb-bar"><span></span></div>
 </div>
-<script>
-(function(){var b=document.getElementById("kora-boot");if(!b)return;
-try{if(sessionStorage.getItem("kora.boot")){b.parentNode.removeChild(b);return}sessionStorage.setItem("kora.boot","1")}catch(e){}
-setTimeout(function(){b.classList.add("kb-hide");setTimeout(function(){b.parentNode&&b.parentNode.removeChild(b)},550)},3500)})();
-</script>
+<script src="/js/boot.js"></script>
 
 <div class="auth-layout">
   <aside class="auth-aside">
@@ -83,6 +79,14 @@ setTimeout(function(){b.classList.add("kb-hide");setTimeout(function(){b.parentN
           <div class="pw-wrap">
             <input class="form-control" id="confirm_password" name="confirm_password" type="password" autocomplete="new-password" required>
             <button class="pw-toggle" type="button" data-toggle-password="#confirm_password" aria-label="Show password"><i class="bi bi-eye"></i></button>
+          </div>
+        </div>
+        <div class="mb-3">
+          <label class="form-label">Terms and Conditions</label>
+          <div id="terms-box" class="border rounded p-3 mb-2" style="max-height:200px;overflow-y:auto;font-size:.85rem;line-height:1.55;white-space:pre-wrap;background:#fafafa">Loading the Terms and Conditions&hellip;</div>
+          <div class="form-check">
+            <input class="form-check-input" type="checkbox" id="accept_terms">
+            <label class="form-check-label small" for="accept_terms">I have read and accept the Terms and Conditions</label>
           </div>
         </div>
         <div id="turnstile" class="mb-3"></div>

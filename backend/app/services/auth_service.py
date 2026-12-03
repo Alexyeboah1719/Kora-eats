@@ -32,7 +32,7 @@ from app.schemas.auth import (
     UserOut,
     VerifyOtpRequest,
 )
-from app.services import audit_service, email_service, email_templates, otp_service
+from app.services import audit_service, email_service, email_templates, legal_service, otp_service
 
 logger = logging.getLogger(__name__)
 Session_ = tuple[User, str, str]  # (user, access_token, refresh_token)
@@ -87,7 +87,15 @@ def _revoke_all_sessions(db: Session, user_id) -> None:
 
 
 # ---------------------------------------------------------------- register / OTP
+def _accept_terms(db: Session, user: User) -> None:
+    """Record which version of the Terms & Conditions this account accepted."""
+    user.terms_version = legal_service.version(db)
+    user.terms_accepted_at = utcnow()
+
+
 def register(db: Session, data: RegisterRequest, background: BackgroundTasks, ip: str | None) -> None:
+    if not data.accept_terms:
+        raise api_error(422, "terms_required", "Please read and accept the Terms and Conditions to create an account.")
     user = get_user_by_email(db, data.email)
     if user:
         if user.is_email_verified:
@@ -104,6 +112,7 @@ def register(db: Session, data: RegisterRequest, background: BackgroundTasks, ip
             profile=UserProfile(full_name=data.full_name, phone=data.phone),
         )
         db.add(user)
+    _accept_terms(db, user)
     db.flush()
     if get_settings().skip_email_verification:      # test mode: no email provider needed, accounts work instantly
         user.is_email_verified = True
@@ -194,7 +203,7 @@ def verify_google_token(credential: str) -> dict:
     )
 
 
-def google_login(db: Session, credential: str, ip, ua) -> Session_:
+def google_login(db: Session, credential: str, ip, ua, accept_terms: bool = False) -> Session_:
     if not get_settings().google_client_id:
         raise api_error(503, "google_not_configured", "Google sign-in is not configured.")
     try:
@@ -208,11 +217,14 @@ def google_login(db: Session, credential: str, ip, ua) -> Session_:
     name = claims.get("name") or email.split("@")[0]
     user = db.scalar(select(User).where(User.google_sub == sub)) or get_user_by_email(db, email)
     if user is None:
+        if not accept_terms:
+            raise api_error(422, "terms_required", "Please read and accept the Terms and Conditions to create an account.")
         user = User(
             email=email, google_sub=sub, is_email_verified=True, is_active=True, role=UserRole.CUSTOMER,
             profile=UserProfile(full_name=name[:100]),
         )
         db.add(user)
+        _accept_terms(db, user)
     else:
         user.google_sub = user.google_sub or sub
         user.is_email_verified = True  # Google has verified this address

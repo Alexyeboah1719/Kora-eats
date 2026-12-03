@@ -1,7 +1,13 @@
 AuthUI.initPasswordToggles();
 AuthUI.redirectIfLoggedIn();
-AuthUI.initGoogle();
+const termsAccepted = () => document.getElementById("accept_terms").checked;
+AuthUI.initGoogle(termsAccepted);
 AuthUI.initTurnstile();
+
+const termsBox = document.getElementById("terms-box");
+fetch("/api/legal/terms").then((r) => r.json()).then((t) => {
+  termsBox.textContent = `${t.title}\n\n${t.body}\n\n— Version ${t.version} —`;
+}).catch(() => { termsBox.textContent = "Couldn't load the Terms and Conditions. Please refresh the page."; });
 const form = document.getElementById("register-form");
 const btn = document.getElementById("submit-btn");
 
@@ -11,6 +17,9 @@ form.addEventListener("submit", async (e) => {
   if (form.password.value !== form.confirm_password.value) {
     return AuthUI.showAlert("Passwords do not match.");
   }
+  if (!termsAccepted()) {
+    return AuthUI.showAlert("Please read and accept the Terms and Conditions to create your account.");
+  }
   const email = form.email.value.trim();
   AuthUI.setLoading(btn, true);
   const r = await AuthApi.register({
@@ -19,6 +28,7 @@ form.addEventListener("submit", async (e) => {
     phone: form.phone.value.trim(),
     password: form.password.value,
     confirm_password: form.confirm_password.value,
+    accept_terms: true,
     turnstile_token: AuthUI.turnstileToken(),
   });
   AuthUI.resetTurnstile();

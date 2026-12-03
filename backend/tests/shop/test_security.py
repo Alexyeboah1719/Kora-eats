@@ -151,7 +151,7 @@ def test_cannot_grant_yourself_a_role(client, emails, db):
     from sqlalchemy import select
     from app.models.user import User, UserRole
     r = client.post("/api/auth/register", json={"full_name": "Mallory", "email": "m@example.com", "password": PASSWORD, "phone": "0241234567",
-                                                "confirm_password": PASSWORD, "role": "ADMIN", "is_active": True, "is_email_verified": True})
+                                                "confirm_password": PASSWORD, "accept_terms": True, "role": "ADMIN", "is_active": True, "is_email_verified": True})
     assert r.status_code == 201
     u = db.scalar(select(User).where(User.email == "m@example.com"))
     assert u.role == UserRole.CUSTOMER and u.is_email_verified is False              # extra fields were ignored
@@ -179,3 +179,19 @@ def test_the_camera_is_allowed_for_our_own_pages_only(client):
     pp = client.get("/api/health").headers["permissions-policy"]
     assert "camera=(self)" in pp and "geolocation=(self)" in pp
     assert "microphone=()" in pp and "payment=()" in pp                                   # everything we don't use stays off
+
+
+def test_admin_can_edit_terms_and_new_accounts_record_the_version(client, make_user, login, db):
+    from sqlalchemy import select
+    from app.models.user import User, UserRole
+    admin = make_user("admin@x.com", UserRole.ADMIN, "The Boss")
+    c = login(admin)
+    r = c.put("/api/admin/legal/terms", json={"title": "Updated Terms", "body": "These are the new terms. " * 10})
+    assert r.status_code == 200
+    t = client.get("/api/legal/terms").json()
+    assert t["version"] == 2 and t["title"] == "Updated Terms"
+    body = {"email": "t@example.com", "password": PASSWORD, "confirm_password": PASSWORD,
+            "full_name": "T Eye", "phone": "0241234567", "accept_terms": True}
+    assert client.post("/api/auth/register", json=body).status_code == 201
+    u = db.scalar(select(User).where(User.email == "t@example.com"))
+    assert u.terms_version == "v2" and u.terms_accepted_at is not None

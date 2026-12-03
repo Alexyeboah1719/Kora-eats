@@ -91,7 +91,7 @@ def register(client, emails):
     def _register(email="ama@example.com", name="Ama Mensah", password=PASSWORD):
         return client.post("/api/auth/register", json={
             "full_name": name, "email": email, "phone": "0241234567",
-            "password": password, "confirm_password": password})
+            "password": password, "confirm_password": password, "accept_terms": True})
     return _register
 
 

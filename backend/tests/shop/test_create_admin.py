@@ -40,7 +40,7 @@ def test_rerunning_resets_the_password_and_promotes_an_existing_user(monkeypatch
 
 
 def test_the_website_can_never_create_an_admin(client, db):
-    body = {"email": "sneaky@example.com", "password": "Str0ng!Pass-2026", "confirm_password": "Str0ng!Pass-2026", "full_name": "Sneaky Person", "phone": "0241234567"}
+    body = {"email": "sneaky@example.com", "password": "Str0ng!Pass-2026", "confirm_password": "Str0ng!Pass-2026", "full_name": "Sneaky Person", "phone": "0241234567", "accept_terms": True}
     for extra in ({}, {"role": "ADMIN"}, {"is_admin": True}):
         client.post("/api/auth/register", json={**body, **extra})
         u = db.scalar(select(User).where(User.email == "sneaky@example.com"))

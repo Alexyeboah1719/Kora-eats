@@ -25,8 +25,8 @@ from app.models.reviews import Review
 from app.models.riders import DeliveryRider
 from app.models.user import User, UserRole
 from app.schemas.auth import MessageResponse
-from app.services import (analytics_service, audit_service, debt_service, email_templates, notification_service,
-                          order_service, return_service, review_service, settings_service)
+from app.services import (analytics_service, audit_service, debt_service, email_templates, legal_service,
+                          notification_service, order_service, return_service, review_service, settings_service)
 
 router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(require_roles(UserRole.ADMIN))])
 Admin = Depends(require_roles(UserRole.ADMIN))
@@ -364,3 +364,22 @@ def put_setting(key: str, data: SettingIn, admin: User = Depends(require_roles(U
     audit_service.record(db, "setting_changed", admin.id, detail=f"{key}={data.value}")
     db.commit()
     return MessageResponse(message="Setting saved.")
+
+
+# ------------------------------------------------------------------ legal documents
+@router.get("/legal/terms")
+def get_terms(db: Session = Depends(get_db)):
+    return legal_service.current(db)
+
+
+class LegalIn(BaseModel):
+    title: str = Field(min_length=3, max_length=160)
+    body: str = Field(min_length=100, max_length=50000)
+
+
+@router.put("/legal/terms", response_model=MessageResponse)
+def put_terms(data: LegalIn, admin: User = Depends(require_roles(UserRole.ADMIN)), db: Session = Depends(get_db)):
+    doc = legal_service.save(db, data.title, data.body, admin.id)
+    audit_service.record(db, "terms_updated", admin.id, detail=f"v{doc['version']}")
+    db.commit()
+    return MessageResponse(message=f"Terms saved (version {doc['version']}). New accounts must accept this version.")

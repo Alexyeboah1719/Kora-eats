@@ -38,11 +38,7 @@
   <div class="kb-tag">Good food, close to you</div>
   <div class="kb-bar"><span></span></div>
 </div>
-<script>
-(function(){var b=document.getElementById("kora-boot");if(!b)return;
-try{if(sessionStorage.getItem("kora.boot")){b.parentNode.removeChild(b);return}sessionStorage.setItem("kora.boot","1")}catch(e){}
-setTimeout(function(){b.classList.add("kb-hide");setTimeout(function(){b.parentNode&&b.parentNode.removeChild(b)},550)},3500)})();
-</script>
+<script src="/js/boot.js"></script>
 
   <div id="dash-root"></div>
   <div class="toast-container position-fixed bottom-0 end-0 p-3">
@@ -78,6 +74,7 @@ setTimeout(function(){b.classList.add("kb-hide");setTimeout(function(){b.parentN
   <script src="/js/admin-notify.js"></script>
   <script src="/js/admin-reports.js"></script>
   <script src="/js/admin-settings.js"></script>
+  <script src="/js/admin-legal.js"></script>
   <script src="/js/dash-notifs.js"></script>
   <script src="/js/notifs.js"></script>
   <script src="/js/pwa.js"></script>

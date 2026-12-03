@@ -94,7 +94,8 @@ def test_hourly_otp_cap(client, emails, register):
                                         ("12345678", "12345678"), (PASSWORD, "Different123")])
 def test_bad_passwords_rejected(client, pw, confirm):
     r = client.post("/api/auth/register", json={
-        "full_name": "Kofi", "email": "k@example.com", "password": pw, "confirm_password": confirm})
+        "full_name": "Kofi", "email": "k@example.com", "password": pw, "confirm_password": confirm,
+        "accept_terms": True})
     assert r.status_code == 422
 
 
@@ -195,6 +196,31 @@ def test_reset_with_bad_token_rejected(client):
     assert r.status_code == 400
 
 
+# ---------------------------------------------------------------- terms & conditions
+def test_register_requires_accepting_terms(client):
+    r = client.post("/api/auth/register", json={
+        "full_name": "Ama", "email": "ama2@example.com", "phone": "0241234567",
+        "password": PASSWORD, "confirm_password": PASSWORD})                     # no accept_terms
+    assert r.status_code == 422
+    assert r.json()["detail"]["code"] == "terms_required"
+
+
+def test_terms_are_public(client):
+    r = client.get("/api/legal/terms")
+    assert r.status_code == 200
+    t = r.json()
+    assert t["title"] and "confidential" in t["body"].lower() and t["version"] >= 1
+
+
+def test_google_signup_requires_accepting_terms(client, monkeypatch):
+    monkeypatch.setattr(get_settings(), "google_client_id", "test-client")
+    monkeypatch.setattr(auth_service, "verify_google_token",
+                        lambda c: {"sub": "g-new", "email": "new@example.com", "email_verified": True, "name": "New"})
+    assert client.post("/api/auth/google", json={"credential": "x" * 20}).status_code == 422
+    r = client.post("/api/auth/google", json={"credential": "x" * 20, "accept_terms": True})
+    assert r.status_code == 200
+
+
 # ---------------------------------------------------------------- Google
 def test_google_disabled_without_client_id(client):
     assert client.get("/api/auth/config").json()["google_client_id"] is None
@@ -205,7 +231,7 @@ def test_google_login_creates_and_links(client, emails, monkeypatch, db):
     monkeypatch.setattr(get_settings(), "google_client_id", "test-client")
     claims = {"sub": "g-123", "email": "Yaa@Example.com", "email_verified": True, "name": "Yaa Asantewaa"}
     monkeypatch.setattr(auth_service, "verify_google_token", lambda c: claims)
-    r = client.post("/api/auth/google", json={"credential": "x" * 20})
+    r = client.post("/api/auth/google", json={"credential": "x" * 20, "accept_terms": True})
     assert r.status_code == 200 and r.json()["user"]["role"] == "CUSTOMER"
     assert db.scalar(select(User).where(User.email == "yaa@example.com")).google_sub == "g-123"
     client.post("/api/auth/logout")
