@@ -54,8 +54,10 @@ def _send_push(subs: list[dict], payload: dict) -> None:
 
 def notify(db: Session, user_id, type_: str, title: str, body: str, url: str | None = None,
            email: tuple[str, str] | None = None, email_to: str | None = None, push: bool = True,
-           background: BackgroundTasks | None = None) -> Notification:
-    """Creates the in-app notification now (inside the caller's transaction) and queues email + push."""
+           background: BackgroundTasks | None = None, push_extra: dict | None = None) -> Notification:
+    """Creates the in-app notification now (inside the caller's transaction) and queues email + push.
+    push_extra merges into the Web Push payload — e.g. {"actions": [...], "action_url": ...} for
+    buttons the service worker can run (like "Accept delivery") while the phone is locked."""
     n = Notification(user_id=user_id, type=type_, title=title[:120], body=body[:300], url=url)
     db.add(n)
     if email and email_to:
@@ -64,5 +66,6 @@ def notify(db: Session, user_id, type_: str, title: str, body: str, url: str | N
         subs = [{"endpoint": x.endpoint, "p256dh": x.p256dh, "auth": x.auth}
                 for x in db.scalars(select(PushSubscription).where(PushSubscription.user_id == user_id))]
         if subs:
-            _run(background, _send_push, subs, {"title": title, "body": body, "url": url or "/", "type": type_})
+            payload = {"title": title, "body": body, "url": url or "/", "type": type_, **(push_extra or {})}
+            _run(background, _send_push, subs, payload)
     return n

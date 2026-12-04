@@ -54,8 +54,18 @@ def cod_block_reason(db: Session, rider: DeliveryRider, order: Order) -> str | N
 
 def _cod_money(o: Order, keep: Decimal) -> dict:
     """COD cash breakdown for the rider: they collect the whole order total in cash, keep
-    their delivery share, and the rest is recovered automatically from wallet earnings."""
-    return {"collected": float(o.total), "keep": float(keep), "platform_debit": float(money(o.total - keep))}
+    their delivery share, and the rest is recovered automatically from wallet earnings.
+    The amount owed back splits into the vendor's payout and KORA EATS' cut, so the rider
+    can see exactly where every collected cedi goes."""
+    from app.services import wallet_service as ws
+    vendor_pct, rider_keep = ws.rates()
+    e = ws.economics(o, Decimal(str(vendor_pct)), rider_keep, rider_involved=True)
+    fee = money(Decimal(o.delivery_fee or 0))
+    vendor_payout = e.vendor_net
+    return {"collected": float(o.total), "food": float(money(o.total - fee)), "delivery_fee": float(fee),
+            "keep": float(keep), "vendor_payout": float(vendor_payout),
+            "platform_cut": float(money(o.total - keep - vendor_payout)),
+            "platform_debit": float(money(o.total - keep))}
 
 
 def rider_view(db: Session, o: Order, d: Delivery | None = None) -> dict:
@@ -86,12 +96,13 @@ def available(db: Session, rider: DeliveryRider) -> list[dict]:
     from app.services import dispatch_service as dsp          # imported here: dispatch_service itself uses this module
     now = utcnow()
     mine = dsp._active_by_rider(db, [rider.id])[rider.id]
+    decline_rate = dsp.decline_stats(db, [rider.id], now).get(rider.id, 0.0)
     out = []
     for o in dsp.waiting_orders(db):
         v = rider_view(db, o)
         v["pickup_km"] = (round(haversine_km(rider.current_lat, rider.current_lng, o.vendor.latitude, o.vendor.longitude), 2)
                           if rider.current_lat is not None else None)
-        plan = dsp.evaluate(rider, o, mine, now)
+        plan = dsp.evaluate(rider, o, mine, now, decline_rate=decline_rate)
         v["priority"] = dsp.priority(o, now)
         v["recommended"] = any(p.rider.id == rider.id for p in dsp.recommended(db, o, now=now))
         v["smart"] = None if plan is None else {"score": round(plan.score * 100), "pickup_eta_minutes": plan.pickup_eta, "delivery_eta_minutes": plan.delivery_eta,
@@ -246,13 +257,56 @@ def arrived(db, rider, order_id, wait_minutes, background) -> dict:
     return rider_view(db, o, d)
 
 
+def offer_push(order_id: int, assigned: bool = False) -> dict:
+    """Push payload extras for a delivery offer: Accept/Decline buttons the service worker can
+    run while the phone is locked. `assigned` = the order is already theirs (decline = release);
+    otherwise it's a pool offer (decline just records the pass so they're offered less)."""
+    return {"actions": [{"action": "accept", "title": "Accept"}, {"action": "decline", "title": "Decline"}],
+            "actions_api": {
+                "accept": {"url": f"/api/rider/deliveries/{order_id}/" + ("accept-assignment" if assigned else "accept"), "body": "{}"},
+                "decline": {"url": f"/api/rider/deliveries/{order_id}/release" if assigned else f"/api/rider/offers/{order_id}/decline", "body": "{}"},
+            },
+            "sticky": True}
+
+
+def accept_assignment(db: Session, rider: DeliveryRider, order_id: int) -> dict:
+    """Rider tapped 'Accept' on the assignment notification: confirms they're coming and resets
+    the no-response timer, so dispatch won't reassign the order out from under them."""
+    o, d = _my_delivery(db, rider, order_id)
+    if o.status != S.RIDER_ASSIGNED:
+        raise api_error(409, "not_waiting", "This delivery isn't waiting for your confirmation.")
+    if d.picked_up_at is not None:
+        raise api_error(409, "already_picked_up", "You've already picked this order up.")
+    d.accepted_at = utcnow()
+    db.commit()
+    return rider_view(db, o, d)
+
+
+def decline_offer(db: Session, rider: DeliveryRider, order_id: int) -> dict:
+    """Rider tapped 'Decline' on a pool offer (not yet assigned to them): record the pass so
+    auto-dispatch skips them for this order and scores them lower on future offers."""
+    o = order_service.lock_order(db, order_id)
+    if o is None or o.status != S.READY_FOR_PICKUP or o.fulfillment_type == FulfillmentType.PICKUP:
+        raise api_error(404, "not_found", "Delivery offer not found.")
+    if db.scalar(select(Delivery.id).where(Delivery.order_id == o.id)):
+        raise api_error(409, "already_taken", "Another rider already took this delivery.")
+    exists = db.scalar(select(RiderDecline.id).where(RiderDecline.order_id == o.id, RiderDecline.rider_id == rider.id))
+    if exists is None:
+        db.add(RiderDecline(order_id=o.id, rider_id=rider.id))
+        db.commit()
+    return {"declined": True}
+
+
 def release(db, rider, order_id, background):
     """Rider changes their mind before pickup: the order goes back to the pool and auto-dispatch
-    skips this rider for it, so the NEXT best rider gets the offer."""
+    immediately offers it to the NEXT best rider (Bolt-style), skipping this rider for it."""
     o, d = _my_delivery(db, rider, order_id)
     order_service.change_status(db, o, S.READY_FOR_PICKUP, "rider", rider.user_id, "Rider released the delivery", background)
     db.add(RiderDecline(order_id=o.id, rider_id=rider.id))
     db.delete(d)
+    db.commit()
+    from app.services import dispatch_service
+    dispatch_service.auto_assign(db, o, background)      # keep the loop going: next-best rider gets the offer now
     db.commit()
 
 

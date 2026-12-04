@@ -122,6 +122,18 @@ def accept(order_id: int, background: BackgroundTasks, r: DeliveryRider = Depend
     return svc.accept(db, r, order_id, background)
 
 
+@router.post("/deliveries/{order_id}/accept-assignment")
+def accept_assignment(order_id: int, r: DeliveryRider = Depends(require_rider), db: Session = Depends(get_db)):
+    """'Accept' on an assigned-order notification: confirms the rider is coming, resets the response timer."""
+    return svc.accept_assignment(db, r, order_id)
+
+
+@router.post("/offers/{order_id}/decline")
+def decline_offer(order_id: int, r: DeliveryRider = Depends(require_rider), db: Session = Depends(get_db)):
+    """'Decline' on a pool-offer notification: records the pass (no delivery was assigned yet)."""
+    return svc.decline_offer(db, r, order_id)
+
+
 @router.post("/deliveries/{order_id}/pickup")
 def pickup(order_id: int, background: BackgroundTasks, r: DeliveryRider = Depends(require_rider), db: Session = Depends(get_db)):
     return svc.pickup(db, r, order_id, background)

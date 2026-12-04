@@ -218,18 +218,21 @@ def upcoming(db: Session, vendor_id: int = None, rider_id: int = None) -> list:
         rows = db.execute(select(Order).join(_D, _D.order_id == Order.id).where(_D.rider_id == rider_id, Order.status.in_(in_progress),
                                                                                Order.earnings_posted_at.is_(None))
                           .order_by(Order.id.desc()).limit(20)).all()
-        _, rider_keep = rates()
+        vendor_pct, rider_keep = rates()
         out = []
         for (o,) in rows:
-            e = economics(o, Decimal("0"), rider_keep, rider_involved=True)
+            e = economics(o, Decimal(str(vendor_pct)), rider_keep, rider_involved=True)
             row = {"order_id": o.id, "code": o.code, "order_status": o.status.value,
                    "payment_mode": getattr(o, "payment_mode", "ONLINE"), "earn": float(e.rider_net),
                    "cod_collected": None, "cod_keep": None, "cod_debit": None,
+                   "cod_vendor": None, "cod_platform": None,
                    "you_will_earn": float(e.rider_net), "available_after": "delivery"}
             if getattr(o, "payment_mode", "ONLINE") == "COD":
                 row["cod_collected"] = float(o.total)                       # rider collects the whole total in cash
                 row["cod_keep"] = float(e.rider_net)
                 row["cod_debit"] = float(q(o.total - e.rider_net))          # everything except their share, from the wallet
+                row["cod_vendor"] = float(e.vendor_net)                     # of that, the vendor's payout...
+                row["cod_platform"] = float(q(o.total - e.rider_net - e.vendor_net))  # ...and KORA EATS' cut
                 row["you_will_earn"] = float(q(e.rider_net - o.total))
             out.append(row)
         return out

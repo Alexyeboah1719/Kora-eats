@@ -29,6 +29,13 @@ def _rider_user_id(db, order):
     return d.rider.user_id if d is not None else None
 
 
+def _vendor_accept_push(order) -> dict:
+    """Push payload extras: an "Accept order" button that confirms the order (PLACED/PAID -> CONFIRMED)."""
+    return {"actions": [{"action": "accept", "title": "Accept order"}, {"action": "open", "title": "View"}],
+            "actions_api": {"accept": {"url": f"/api/vendor/orders/{order.id}/status", "body": '{"status":"CONFIRMED"}'}},
+            "sticky": True}
+
+
 @order_events.subscribe
 def notify_on_order_events(db, order, old, new, actor_role, background):
     cust = db.get(User, order.customer_id)
@@ -46,7 +53,8 @@ def notify_on_order_events(db, order, old, new, actor_role, background):
         if vendor_owner:
             ns.notify(db, vendor_owner, "new_order", "New pay-on-delivery order!",
                       f"Order {order.code}: {sum(i.quantity for i in order.items)} item(s), {cedis(order.total)} — the customer pays cash on delivery.",
-                      "/vendor/dashboard.html#orders", background=background)
+                      "/vendor/dashboard.html#orders", background=background,
+                      push_extra=_vendor_accept_push(order))
         return
     if new == S.PAID:
         email = et.order_summary_email(cust.profile.full_name, order.code, _items(order), float(order.total),
@@ -54,7 +62,7 @@ def notify_on_order_events(db, order, old, new, actor_role, background):
         to_customer("payment_success", "Payment successful", f"{cedis(order.total)} received for order {order.code}.", email)
         if vendor_owner:
             ns.notify(db, vendor_owner, "new_order", "New order!", f"Order {order.code}: {sum(i.quantity for i in order.items)} item(s), {cedis(order.total)}.",
-                      "/vendor/dashboard.html#orders", background=background)
+                      "/vendor/dashboard.html#orders", background=background, push_extra=_vendor_accept_push(order))
     elif new == S.PAYMENT_FAILED:
         to_customer("payment_failed", "Payment failed", f"We couldn't confirm payment for order {order.code}. You can try again.")
     elif new == S.CONFIRMED:
@@ -71,12 +79,12 @@ def notify_on_order_events(db, order, old, new, actor_role, background):
         best = dispatch_service.recommended(db, order)
         for p in best:                                            # smart dispatch: tell the riders who suit this order best
             ns.notify(db, p.rider.user_id, "delivery_recommended", "Recommended for you",
-                      f"Pickup at {order.vendor.name} is {p.pickup_km:.1f} km away (about {max(p.pickup_eta, 1)} min). You'd earn {cedis(rider_service.earning_for(order))}.",
-                      "/rider/dashboard.html", background=background)
+                      f"Pickup at {order.vendor.name} is {p.pickup_km:.1f} km away (about {max(p.pickup_eta, 1)} min). You'd earn {cedis(rider_service.earning_for(order))}. Accept or decline right from this notification.",
+                      "/rider/dashboard.html", background=background, push_extra=rider_service.offer_push(order.id))
         for r in ([] if best else db.scalars(select(DeliveryRider).where(DeliveryRider.is_online.is_(True),
                                                         DeliveryRider.approval_status == ApprovalStatus.APPROVED).limit(100))):   # nobody has a location: alert everyone online
-            ns.notify(db, r.user_id, "delivery_available", "New delivery available", f"Pickup at {order.vendor.name}.",
-                      "/rider/dashboard.html", background=background)
+            ns.notify(db, r.user_id, "delivery_available", "New delivery available", f"Pickup at {order.vendor.name}. Accept or decline right from this notification.",
+                      "/rider/dashboard.html", background=background, push_extra=rider_service.offer_push(order.id))
     elif new == S.RIDER_ASSIGNED:
         to_customer("rider_assigned", "Rider assigned", "A rider is on the way to pick up your order.")
         if vendor_owner:

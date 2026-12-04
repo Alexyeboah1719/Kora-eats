@@ -19,11 +19,14 @@
       <div class="col-sm-6"><div class="meta">Deliver to</div><strong>${App.esc(d.customer.address)}</strong>${mode === "active" ? `<div class="meta"><i class="bi bi-telephone"></i> <a href="tel:${App.esc(d.customer.phone)}">${App.esc(d.customer.phone)}</a>${d.customer.notes ? " &middot; " + App.esc(d.customer.notes) : ""}</div>` : ""}
         <a class="small" href="${nav(d.customer.lat, d.customer.lng)}" target="_blank" rel="noopener">Directions</a></div></div>
     <div class="d-flex justify-content-between align-items-center flex-wrap gap-2"><span class="meta">${d.item_count} item(s) &middot; ${d.trip_km} km trip${d.pickup_km != null ? " &middot; " + d.pickup_km + " km to pickup" : ""}</span><strong class="text-success">Earn ${App.money(d.earning)}</strong></div>
-    ${d.payment_mode === "COD" && d.cod ? `<div class="small mt-1"><i class="bi bi-cash"></i> <strong>COD${d.cod_collected_at ? " (cash collected)" : ""}:</strong> ${d.cod_collected_at ? "you collected" : "collect"} <strong>${App.money(d.cod.collected)}</strong> cash from the customer. You keep <strong>${App.money(d.cod.keep)}</strong>; <strong>${App.money(d.cod.platform_debit)}</strong> ${d.cod_collected_at ? "was" : "is"} deducted from your wallet earnings automatically (covers the food money + KORA EATS cut).</div>` : ""}
+    ${d.payment_mode === "COD" && d.cod ? `<div class="small mt-1"><i class="bi bi-cash"></i> <strong>COD${d.cod_collected_at ? " — cash collected" : " — pay on delivery"}:</strong> ${d.cod_collected_at ? "You collected" : "Collect"} <strong>${App.money(d.cod.collected)}</strong> cash from the customer
+      (food ${App.money(d.cod.food)} + delivery ${App.money(d.cod.delivery_fee)}). You keep <strong>${App.money(d.cod.keep)}</strong>.
+      You owe <strong>${App.money(d.cod.platform_debit)}</strong>${d.cod_collected_at ? " was" : " is"} deducted from your wallet earnings automatically —
+      <strong>${App.money(d.cod.vendor_payout)}</strong> of it goes to the vendor and <strong>${App.money(d.cod.platform_cut)}</strong> to KORA EATS.</div>` : ""}
     ${d.status === "RETURNED" ? `<div class="meta mt-1 text-warning"><i class="bi bi-arrow-counterclockwise"></i> Returning to the vendor — waiting for them to accept the return.</div>` : ""}
     ${d.status === "ACCEPTED_RETURN" ? `<div class="meta mt-1"><i class="bi bi-arrow-counterclockwise"></i> The vendor accepted — bring the food back, then tap "Handed back to vendor" once you've given it to them.</div>` : ""}
     ${d.wait_until ? `<div class="meta mt-1"><i class="bi bi-hourglass-split"></i> Waiting for the customer${d.wait_minutes ? ` (up to ${d.wait_minutes} min)` : ""} — <span class="wait-cd" data-until="${d.wait_until}"></span> left</div>` : ""}
-    <div class="d-flex gap-2 mt-2 flex-wrap">${mode === "available" ? `<button class="btn btn-dark" data-accept="${d.order_id}">Accept delivery</button>` : ""}
+    <div class="d-flex gap-2 mt-2 flex-wrap">${mode === "available" ? `<button class="btn btn-dark" data-accept="${d.order_id}">Accept delivery</button><button class="btn btn-outline-danger" data-decline="${d.order_id}">Decline</button>` : ""}
       ${mode === "active" && ACTIONS[d.status] ? `<button class="btn btn-dark" data-act="${ACTIONS[d.status][0]}" data-id="${d.order_id}">${ACTIONS[d.status][1]}</button>` : ""}
       ${mode === "active" && d.status === "OUT_FOR_DELIVERY" && !d.arrived_at ? `<button class="btn btn-outline-dark" data-act="arrived" data-id="${d.order_id}">I've arrived</button>` : ""}
       ${mode === "active" && d.status === "RIDER_ARRIVED" && !d.wait_until ? `<button class="btn btn-outline-dark" data-act="arrived" data-id="${d.order_id}">Wait for customer</button>` : ""}
@@ -48,6 +51,7 @@
       const t = e.target.closest("button"); if (!t) return;
       if (t.id === "toggle") { const r = await App.call("/rider/online", { method: "POST", params: { is_online: !me.is_online } }); if (r) { me = r; (typeof RiderTracker !== "undefined" ? RiderTracker : undefined) && (me.is_online ? RiderTracker.start() : RiderTracker.stop()); load(); } }
       else if (t.dataset.accept) { if (await App.call(`/rider/deliveries/${t.dataset.accept}/accept`, { method: "POST" })) { UI.toast("Delivery accepted."); load(); } else load(); }
+      else if (t.dataset.decline) { if (await App.call(`/rider/offers/${t.dataset.decline}/decline`, { method: "POST" })) { UI.toast("Offer declined — we'll show you better-matched ones."); load(); } }
       else if (t.dataset.report) {
         const f = await Dash.formModal({ title: `Report a problem — order`, submitLabel: "Send report", fields: [
           { name: "outcome", label: "What happened?", type: "select", required: true, options: [
@@ -122,7 +126,7 @@
     const e = await App.call("/rider/earnings"); if (!e) return;
     el.innerHTML = `<div class="stat-grid">${Dash.stat(App.money(e.today), "Today")}${Dash.stat(App.money(e.this_week), "This week")}${Dash.stat(App.money(e.all_time), "All time")}${Dash.stat(e.deliveries, "Deliveries")}</div>
       ${e.recent.length ? Dash.table(["Order", "Payment", "Earned", "When"], e.recent.map((r) => `<tr><td>${App.esc(r.code || r.order_id)}</td><td>${r.payment_mode === "COD" ? (r.cod_collected ? "COD — collected" : "COD — not collected") : "Paid online"}</td><td>${App.money(r.earning)}</td><td>${App.fmtDate(r.at)}</td></tr>`)) : App.empty("bi-cash-coin", "No earnings yet", "Complete a delivery to start earning.")}
-      <p class="meta mt-2">Payouts are handled by KORA EATS. Earnings shown are your share of each delivery fee.</p>`;
+      <p class="meta mt-2">Payouts are handled by KORA EATS. Earnings shown are your share of each delivery fee. On cash (COD) orders you collect the customer's full payment — you keep your delivery share and the rest (the vendor's payout + KORA EATS' cut) is deducted from your wallet automatically.</p>`;
   } });
 
   Dash.register("rider", { id: "profile", label: "Profile", icon: "bi-person", async render(el) {

@@ -79,6 +79,47 @@ const Notifs = (() => {
     if (sub) { await App.api("/notifications/push/unsubscribe", { method: "POST", params: { endpoint: sub.endpoint } }); await sub.unsubscribe(); }
     UI.toast("Push notifications turned off.");
   }
+
+  /* Ask for notification permission and subscribe — like a normal app — the first time the
+     signed-in user touches the page. Runs inside a real user gesture (browsers require one).
+     Once per browser session we ask; if they ignore the prompt we don't nag again until next session.
+     If permission was already granted (e.g. new device / cleared subscription) we silently resubscribe. */
+  let autoTried = false;
+  async function autoEnable() {
+    if (autoTried || !supported() || !App.state.user) return;
+    autoTried = true;
+    try {
+      // Ask for permission first — it must happen inside the user gesture, before any await.
+      if (Notification.permission === "denied") return;
+      if (Notification.permission === "default") {
+        if (sessionStorage.getItem("notifs.prompted")) return;
+        sessionStorage.setItem("notifs.prompted", "1");
+        if ((await Notification.requestPermission()) !== "granted") return;
+      }
+      const k = await App.api("/notifications/push/public-key");
+      if (!k.ok || !k.data.public_key) return;
+      const reg = await navigator.serviceWorker.ready;
+      const sub = (await reg.pushManager.getSubscription())
+        || (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(k.data.public_key) }));
+      await App.api("/notifications/push/subscribe", { method: "POST", body: sub.toJSON() });
+    } catch (_) { /* best-effort: the manual toggle on the notifications page still works */ }
+  }
+  ["pointerdown", "keydown"].forEach((ev) => window.addEventListener(ev, () => autoEnable(), { passive: true }));
+
+  /* The service worker forwards pushes that arrive while the app is on screen — pop the
+     in-app alert (toast + chime) immediately instead of waiting for the 15s badge poll. */
+  if ("serviceWorker" in navigator) navigator.serviceWorker.addEventListener("message", (e) => {
+    const d = e.data;
+    if (d && d.type === "kora-push") {
+      chime();
+      UI.toast(`${d.title}: ${d.body}`.slice(0, 140), "success");
+      refreshBadge();
+    } else if (d && d.type === "kora-action-result") {
+      UI.toast(d.message, d.ok ? "success" : "error");
+      refreshBadge();
+    }
+  });
+
   setInterval(() => { if (App.state.user) refreshBadge(); }, 15000);
   document.addEventListener("visibilitychange", () => { if (!document.hidden && App.state.user) refreshBadge(); });
   return { refreshBadge, pushState, enablePush, disablePush };

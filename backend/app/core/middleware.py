@@ -124,7 +124,7 @@ def install(app: FastAPI) -> None:
             if elapsed_ms > SLOW_REQUEST_MS:
                 logger.warning("slow request: %.0fms %s %s rid=%s ip=%s", elapsed_ms, request.method,
                                request.url.path, rid, client_ip(request))
-            await _track_request(request, response, elapsed_ms, rid)
+            _track_in_background(request, response, elapsed_ms, rid)
         return response
 
     @app.exception_handler(Exception)
@@ -171,6 +171,22 @@ def install(app: FastAPI) -> None:
                 e["msg"] = mask_sensitive(e["msg"])
             errors.append(e)
         return JSONResponse({"detail": jsonable_encoder(errors)}, status_code=422)
+
+
+_BG_TASKS: set = set()
+
+
+def _track_in_background(request: Request, response, elapsed_ms: float, rid: str) -> None:
+    """Fire-and-forget request tracking: the response goes out immediately; the DB insert
+    happens on the loop afterwards. Keeps a strong ref so the task isn't GC'd mid-flight."""
+    async def _run():
+        try:
+            await _track_request(request, response, elapsed_ms, rid)
+        except Exception:
+            logger.warning("request tracking failed", exc_info=True)
+    t = asyncio.create_task(_run())
+    _BG_TASKS.add(t)
+    t.add_done_callback(_BG_TASKS.discard)
 
 
 async def _track_request(request: Request, response, elapsed_ms: float, rid: str) -> None:

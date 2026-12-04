@@ -65,7 +65,7 @@
         });
         const upRows = (up && up.orders ? up.orders : []).map((o) => {
           const cash = o.cod_owed != null ? `Collect ${App.money(o.cod_collected)} cash &middot; you keep ${App.money(o.earn)} &middot; owe ${App.money(o.cod_owed)} (deducted)`
-            : o.cod_debit != null ? `Collect ${App.money(o.cod_collected)} cash &middot; you keep ${App.money(o.cod_keep)} &middot; ${App.money(o.cod_debit)} deducted`
+            : o.cod_debit != null ? `Collect ${App.money(o.cod_collected)} cash &middot; you keep ${App.money(o.cod_keep)} &middot; ${App.money(o.cod_debit)} deducted${o.cod_vendor != null ? ` (vendor ${App.money(o.cod_vendor)} + KORA EATS ${App.money(o.cod_platform)})` : ""}`
             : o.cod_collected_by === "rider" ? "Rider collects the cash"
             : o.payment_mode === "COD" ? "COD" : "";
           return `<tr><td>${App.esc(o.code)}</td><td>${App.esc(App.STATUS_LABEL[o.order_status] || o.order_status)}</td>
@@ -76,9 +76,9 @@
           <div class="stat-grid">${statCells.join("")}</div>
           ${(w.owed_to_platform || 0) > 0 ? `<div class="alert alert-warning py-2 small mb-2"><i class="bi bi-exclamation-triangle"></i> You owe KORA EATS <strong>${App.money(w.owed_to_platform)}</strong> — it's deducted automatically from your next earnings.</div>` : ""}
           ${prefix === "/rider" && (b.cash_in_hand || 0) > 0 ? `<div class="chart-box mb-3"><h2 class="h6">Cash you collected</h2>
-            <p class="small mb-0">You collected <strong>${App.money(b.cash_in_hand)}</strong> cash from customers — you keep it, no need to hand anything in.
-            It's being <strong>deducted from your wallet earnings automatically</strong>: your next online deliveries will first pay this back,
-            and you can't take more cash orders until it clears. It's kept fully separate from Paystack money.</p></div>` : ""}
+            <p class="small mb-0">You collected <strong>${App.money(b.cash_in_hand)}</strong> cash from customers. You keep your delivery share of each order —
+            the rest (the vendor's payout + KORA EATS' cut) is <strong>deducted from your wallet earnings automatically</strong>: your next online deliveries will
+            first pay this back, and you can't take more cash orders until it clears. It's kept fully separate from Paystack money.</p></div>` : ""}
           <p class="meta mb-2">${App.esc(w.explain || "")}${w.rates ? ` &middot; ${w.rates.commission_percent !== undefined ? w.rates.commission_percent + "% commission" : w.rates.deduction_percent + "% deduction"}` : ""}</p>
           <div class="chart-box mb-3"><h2 class="h6">Where we send your money</h2>${paHtml}</div>
           <div class="chart-box mb-3"><h2 class="h6">Withdraw</h2>

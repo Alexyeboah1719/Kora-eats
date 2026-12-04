@@ -7,7 +7,7 @@ All times are estimates from straight-line distances and an average speed, and a
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.geo import angle_diff, bearing_deg, haversine_km
@@ -26,6 +26,8 @@ BATCH_ANGLE = 60.0          # ...and the two journeys head within 60 degrees of 
 HANDOVER_MINUTES = 2
 DECLINE_COOLDOWN = timedelta(minutes=15)   # a rider who passed on an order is skipped for this long
 ASSIGN_TIMEOUT = timedelta(minutes=10)     # an assignment the rider never acted on goes back to the pool
+DECLINE_WINDOW_DAYS = 7                    # decline rate is measured over the last week
+DECLINE_PENALTY = 0.35                     # max score penalty for a rider who declines everything
 
 
 @dataclass
@@ -79,8 +81,11 @@ def priority(o: Order, now: datetime) -> dict:
             "reason": (f"Ready {wait} min ago" if wait >= URGENT_WAIT_MINUTES else "Scheduled delivery is due soon" if due_soon else None)}
 
 
-def evaluate(rider: DeliveryRider, order: Order, actives: list[Order], now: datetime) -> Plan | None:
-    """None = this rider can't take the order (no position, or already at capacity)."""
+def evaluate(rider: DeliveryRider, order: Order, actives: list[Order], now: datetime,
+             decline_rate: float = 0.0) -> Plan | None:
+    """None = this rider can't take the order (no position, or already at capacity).
+    decline_rate (0-1) is the rider's recent pass rate — Bolt-style: serial decliners score lower
+    on every offer, even when they're the closest rider."""
     if rider.current_lat is None or rider.last_location_at is None or len(actives) >= MAX_ACTIVE:
         return None
     here, (v, c) = (rider.current_lat, rider.current_lng), _pts(order)
@@ -111,6 +116,9 @@ def evaluate(rider: DeliveryRider, order: Order, actives: list[Order], now: date
     if stale:
         reasons.append(f"Location last updated over {STALE_MINUTES} minutes ago")
     score = 1.0 / (1.0 + (delivery_eta / 45.0) ** 2) + (0.15 if batching else 0.0) - 0.08 * len(actives) - (0.1 if stale else 0.0)
+    score -= DECLINE_PENALTY * decline_rate
+    if decline_rate >= 0.5:
+        reasons.append(f"Passed on {round(decline_rate * 100)}% of recent offers")
     return Plan(rider=rider, score=round(score, 4), pickup_km=round(pickup_km, 2), pickup_eta=pickup_eta, delivery_eta=delivery_eta,
                 trip_km=round(trip_km, 2), active=len(actives), batching=batching, stale=stale, reasons=reasons)
 
@@ -130,6 +138,27 @@ def eligible_riders(db: Session) -> list[DeliveryRider]:
     return list(db.scalars(select(DeliveryRider).where(DeliveryRider.is_online.is_(True), DeliveryRider.approval_status == ApprovalStatus.APPROVED)).unique())
 
 
+def decline_stats(db: Session, rider_ids: list[int], now: datetime) -> dict[int, float]:
+    """Each rider's offer pass rate over the last DECLINE_WINDOW_DAYS: declines / (declines + completed deliveries).
+    A rider who ignores or releases offers sinks in the rankings on EVERY order, not just the one they passed on."""
+    if not rider_ids:
+        return {}
+    since = now - timedelta(days=DECLINE_WINDOW_DAYS)
+    declines = dict(db.execute(select(RiderDecline.rider_id, func.count(RiderDecline.id))
+                               .where(RiderDecline.rider_id.in_(rider_ids), RiderDecline.created_at >= since)
+                               .group_by(RiderDecline.rider_id)).all())
+    completed = dict(db.execute(select(Delivery.rider_id, func.count(Delivery.id))
+                                .join(Order, Order.id == Delivery.order_id)
+                                .where(Delivery.rider_id.in_(rider_ids), Delivery.delivered_at >= since,
+                                       Order.status.in_([S.DELIVERED, S.COLLECTED]))
+                                .group_by(Delivery.rider_id)).all())
+    out = {}
+    for rid in rider_ids:
+        d, c = declines.get(rid, 0), completed.get(rid, 0)
+        out[rid] = d / (d + c) if (d + c) else 0.0
+    return out
+
+
 def recommend(db: Session, order: Order, limit: int = 3, now: datetime | None = None) -> list[Plan]:
     """The best riders for an order, best first. Pickup orders are never dispatched."""
     if order.fulfillment_type != FulfillmentType.DELIVERY:
@@ -137,7 +166,8 @@ def recommend(db: Session, order: Order, limit: int = 3, now: datetime | None = 
     now = now or utcnow()
     riders = eligible_riders(db)
     actives = _active_by_rider(db, [r.id for r in riders])
-    plans = [p for r in riders if (p := evaluate(r, order, actives[r.id], now))]
+    rates = decline_stats(db, [r.id for r in riders], now)
+    plans = [p for r in riders if (p := evaluate(r, order, actives[r.id], now, decline_rate=rates.get(r.id, 0.0)))]
     if order.payment_mode == "COD":
         plans = [p for p in plans if cod_block_reason(db, p.rider, order) is None]
     return sorted(plans, key=lambda p: -p.score)[:limit]
@@ -172,7 +202,7 @@ def declined_rider_ids(db: Session, order_id: int, now: datetime) -> set[int]:
 def auto_assign(db: Session, order: Order, background=None) -> DeliveryRider | None:
     """Give a ready order to the best online rider near it, skipping riders who recently declined.
     Returns the rider, or None if nobody suitable is online (the order stays in the pool)."""
-    from app.services import notification_service, order_service
+    from app.services import notification_service, order_service, rider_service as _rs
     if order.fulfillment_type != FulfillmentType.DELIVERY or order.status != S.READY_FOR_PICKUP:
         return None
     if db.scalar(select(Delivery.id).where(Delivery.order_id == order.id)):
@@ -188,7 +218,8 @@ def auto_assign(db: Session, order: Order, background=None) -> DeliveryRider | N
                                 f"Auto-assigned to {rider.user.profile.full_name} ({plan.pickup_km} km away)", background)
     notification_service.notify(db, rider.user_id, "delivery_assigned", "Delivery assigned to you",
                                 f"Pickup at {order.vendor.name} — about {plan.pickup_eta} min away, you'll earn {earning_for(order)}. "
-                                "Open your dashboard to confirm pickup.", "/rider/dashboard.html", background=background)
+                                "Accept or decline right from this notification.", "/rider/dashboard.html", background=background,
+                                push_extra=_rs.offer_push(order.id, assigned=True))
     return rider
 
 

@@ -10,7 +10,7 @@ from app.models.audit import AuditLog
 from app.models.catalog import ApprovalStatus, Vendor
 from app.models.notifications import Notification
 from app.models.orders import FulfillmentType, Order, OrderItem, OrderStatus as S, OrderStatusHistory
-from app.models.riders import Delivery
+from app.models.riders import Delivery, RiderDecline
 from app.models.user import UserRole
 from app.services import dispatch_service as dsp, quote_service
 from tests.shop.test_notifications import advance_to, titles
@@ -237,3 +237,69 @@ def test_admin_assignment_guards(world, db, make_rider, cust, admin):
     assert admin.post(url(pick.id), json={"rider_id": busy.id, "force": True}).json()["detail"]["code"] == "pickup_order"
     assert admin.post(url(99999), json={"rider_id": busy.id, "force": True}).status_code == 404
     assert admin.post(url(o.id), json={"rider_id": busy.id, "force": True}).status_code == 200                # an explicit override is allowed (and audited)
+
+
+# ---------------------------------------------------------------- Bolt-style offers: decline -> next rider, decline-rate penalty
+def test_declining_a_pool_offer_is_recorded(world, db, make_rider, login, cust):
+    u, r = make_rider("decliner@example.com", name="Decliner"); put(r, 5.5565, -0.1830)
+    o = raw_order(db, world.near, cust, C_NEAR); db.commit()
+    c = login(u)
+    assert c.post(f"/api/rider/offers/{o.id}/decline").status_code == 200
+    assert db.scalar(select(RiderDecline.rider_id).where(RiderDecline.order_id == o.id, RiderDecline.rider_id == r.id)) == r.id
+    assert c.post(f"/api/rider/offers/{o.id}/decline").status_code == 200                  # idempotent: still just one decline row
+    assert dsp.declined_rider_ids(db, o.id, utcnow()) == {r.id}
+
+
+def test_decline_offer_guards(world, db, make_rider, login, cust):
+    u, r = make_rider("guard@example.com", name="Guard"); put(r, 5.5565, -0.1830)
+    gone = raw_order(db, world.near, cust, C_NEAR, status=S.PICKED_UP)                    # not waiting in the pool
+    taken = raw_order(db, world.near, cust, (5.5580, -0.1810)); assign(db, r, taken)
+    db.commit()
+    c = login(u)
+    assert c.post(f"/api/rider/offers/{gone.id}/decline").status_code == 404
+    assert c.post(f"/api/rider/offers/{taken.id}/decline").json()["detail"]["code"] == "already_taken"
+    assert c.post("/api/rider/offers/99999/decline").status_code == 404
+
+
+def test_serial_decliners_score_lower_on_every_offer(world, db, make_rider, cust):
+    _, near_r = make_rider("rate-near@example.com", name="RateNear"); put(near_r, 5.5562, -0.1830)
+    _, mid_r = make_rider("rate-mid@example.com", name="RateMid"); put(mid_r, 5.5600, -0.1830)
+    for _ in range(3):
+        db.add(RiderDecline(order_id=raw_order(db, world.near, cust, C_NEAR).id, rider_id=near_r.id))
+    db.commit()
+    o = raw_order(db, world.near, cust, C_NEAR)
+    base = dsp.evaluate(near_r, o, [], utcnow())
+    penalised = dsp.evaluate(near_r, o, [], utcnow(), decline_rate=1.0)
+    assert penalised.score == pytest.approx(base.score - dsp.DECLINE_PENALTY, abs=0.01)
+    assert any("Passed on 100%" in reason for reason in penalised.reasons)
+    rates = dsp.decline_stats(db, [near_r.id, mid_r.id], utcnow())
+    assert rates[near_r.id] == 1.0 and rates[mid_r.id] == 0.0
+    assert [p.rider.id for p in dsp.recommend(db, o)] == [mid_r.id, near_r.id]              # closer but serial decliner loses
+
+
+def test_release_offers_the_order_to_the_next_best_rider(world, db, make_rider, login, cust):
+    ua, ra = make_rider("rel-a@example.com", name="RelA"); put(ra, 5.5562, -0.1830)
+    ub, rb = make_rider("rel-b@example.com", name="RelB"); put(rb, 5.5570, -0.1830)
+    o = raw_order(db, world.near, cust, C_NEAR)
+    assign(db, ra, o); o.status = S.RIDER_ASSIGNED; db.commit()
+    assert login(ua).post(f"/api/rider/deliveries/{o.id}/release").status_code == 200
+    db.expire_all()
+    assert db.get(Order, o.id).status == S.RIDER_ASSIGNED                                     # reassigned, not left in the pool
+    assert db.scalar(select(Delivery.rider_id).where(Delivery.order_id == o.id)) == rb.id     # ...to the NEXT rider
+    assert "Delivery assigned to you" in titles(db, ub) and db.scalar(select(RiderDecline.id).where(
+        RiderDecline.order_id == o.id, RiderDecline.rider_id == ra.id)) is not None
+
+
+def test_accepting_an_assignment_resets_the_response_timer(world, db, make_rider, login, cust):
+    u, r = make_rider("accept-assign@example.com", name="AccA"); put(r, 5.5562, -0.1830)
+    o = raw_order(db, world.near, cust, C_NEAR)
+    assign(db, r, o); o.status = S.RIDER_ASSIGNED; db.flush()
+    d = db.scalar(select(Delivery).where(Delivery.order_id == o.id))
+    d.accepted_at = utcnow() - timedelta(minutes=9)                                            # about to be reassigned as stale
+    db.commit()
+    c = login(u)
+    assert c.post(f"/api/rider/deliveries/{o.id}/accept-assignment").status_code == 200
+    db.expire_all()
+    assert db.get(Delivery, d.id).accepted_at > utcnow() - timedelta(minutes=1)               # fresh window to reach the vendor
+    other = make_rider("accept-other@example.com", name="Other")[1]
+    assert login(other.user).post(f"/api/rider/deliveries/{o.id}/accept-assignment").status_code == 404

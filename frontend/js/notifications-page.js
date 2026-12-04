@@ -6,8 +6,10 @@
     <div id="push-card"></div><div id="list">${App.skeletons(3)}</div>`;
   async function renderPush() {
     const st = await Notifs.pushState(), el = document.getElementById("push-card");
+    const ios = /iphone|ipad|ipod/i.test(navigator.userAgent) && !window.matchMedia("(display-mode: standalone)").matches && navigator.standalone !== true;
     const msg = { off: ["Get alerts even when the app is closed", "Enable push notifications", "enable"], on: ["Push notifications are on for this device", "Turn off", "disable"],
-      denied: ["Notifications are blocked in your browser settings.", null], unsupported: ["This browser doesn't support push notifications.", null], unconfigured: ["Push notifications aren't set up on this server yet.", null] }[st];
+      denied: ["Notifications are blocked in your browser settings.", null], unsupported: [ios ? "On iPhone, notifications only work in the installed app — add KORA EATS to your home screen first." : "This browser doesn't support push notifications.", null],
+      unconfigured: ["Push notifications aren't set up on this server yet.", null] }[st];
     el.innerHTML = `<div class="panel mb-3 d-flex justify-content-between align-items-center flex-wrap gap-2"><span><i class="bi bi-bell"></i> ${msg[0]}</span>${msg[1] ? `<button class="btn btn-sm btn-dark" data-push="${msg[2]}">${msg[1]}</button>` : ""}</div>`;
   }
   async function load() {
