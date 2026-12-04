@@ -66,25 +66,26 @@ def detect_greeting(text: str) -> str | None:
         r"^(morning|afternoon|evening)[.!]*$": None,
     }
     
+    suggestions = ' Try: "jollof under GH₵50", "spicy options near me", or ask me to customize a dish.'
     for pattern, _ in greetings.items():
         if re.match(pattern, text_lower):
             hour = datetime.now().hour
             if hour < 12:
-                return "Good morning! I'm here to help you find the perfect meal. What are you craving today?"
+                return "Good morning! I'm here to help you find the perfect meal. What are you craving today?" + suggestions
             elif hour < 17:
-                return "Good afternoon! Hungry? Tell me what you're in the mood for, and I'll find you something great."
+                return "Good afternoon! Hungry? Tell me what you're in the mood for, and I'll find you something great." + suggestions
             else:
-                return "Good evening! Looking for dinner? I can help you find the perfect meal. What's on your mind?"
+                return "Good evening! Looking for dinner? I can help you find the perfect meal. What's on your mind?" + suggestions
     
     # Check for conversational greetings
     if re.search(r"\b(hi|hello|hey)\b", text_lower) and len(text_lower.split()) <= 5:
         hour = datetime.now().hour
         if hour < 12:
-            return "Good morning! I'm here to help you find the perfect meal. What are you craving today?"
+            return "Good morning! I'm here to help you find the perfect meal. What are you craving today?" + suggestions
         elif hour < 17:
-            return "Good afternoon! Hungry? Tell me what you're in the mood for, and I'll find you something great."
+            return "Good afternoon! Hungry? Tell me what you're in the mood for, and I'll find you something great." + suggestions
         else:
-            return "Good evening! Looking for dinner? I can help you find the perfect meal. What's on your mind?"
+            return "Good evening! Looking for dinner? I can help you find the perfect meal. What's on your mind?" + suggestions
     
     return None
 
@@ -267,8 +268,10 @@ def answer(db: Session, user: User | None, text: str, pos) -> dict:
         if ingredient_answer:
             return {"reply": ingredient_answer, "items": [], "filters": [], "parsed": None}
     
-    # Check for meal customization requests
-    if re.search(r"\b(extra|less|no|without|add|remove|spicy|mild|portion|side)\b", text_lower):
+    # Check for meal customization requests — only on modification intent words.
+    # Bare preference words ("spicy", "mild") are searches, not customizations:
+    # "extra spicy"/"less spicy"/"no spice" still match via extra/less/no/without.
+    if re.search(r"\b(extra|less|no|without|add|remove|portion|side)\b", text_lower):
         custom = parse_customization(text)
         if any([custom.portion, custom.spice_level, custom.add_ingredients, 
                 custom.remove_ingredients, custom.extra_sides, custom.remove_sides]):

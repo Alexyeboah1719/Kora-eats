@@ -32,10 +32,15 @@ from app.schemas.auth import (
     UserOut,
     VerifyOtpRequest,
 )
-from app.services import audit_service, email_service, email_templates, legal_service, otp_service
+from app.services import audit_service, client_info, email_service, email_templates, legal_service, otp_service
 
 logger = logging.getLogger(__name__)
 Session_ = tuple[User, str, str]  # (user, access_token, refresh_token)
+
+
+def _client_fields(ip, ua, headers) -> dict:
+    """Device + location kwargs for audit_service.record."""
+    return {"device": client_info.device_summary(ua), "location": client_info.location_summary(ip, headers)}
 
 
 def to_user_out(user: User) -> UserOut:
@@ -93,7 +98,8 @@ def _accept_terms(db: Session, user: User) -> None:
     user.terms_accepted_at = utcnow()
 
 
-def register(db: Session, data: RegisterRequest, background: BackgroundTasks, ip: str | None) -> None:
+def register(db: Session, data: RegisterRequest, background: BackgroundTasks, ip: str | None,
+             ua: str | None = None, headers=None) -> None:
     if not data.accept_terms:
         raise api_error(422, "terms_required", "Please read and accept the Terms and Conditions to create an account.")
     user = get_user_by_email(db, data.email)
@@ -116,13 +122,13 @@ def register(db: Session, data: RegisterRequest, background: BackgroundTasks, ip
     db.flush()
     if get_settings().skip_email_verification:      # test mode: no email provider needed, accounts work instantly
         user.is_email_verified = True
-    audit_service.record(db, "register", user.id, ip)
+    audit_service.record(db, "register", user.id, ip, **_client_fields(ip, ua, headers))
     db.commit()
     if not user.is_email_verified:
         _queue_otp(db, user, background)
 
 
-def verify_otp(db: Session, data: VerifyOtpRequest, background: BackgroundTasks, ip, ua) -> Session_:
+def verify_otp(db: Session, data: VerifyOtpRequest, background: BackgroundTasks, ip, ua, headers=None) -> Session_:
     user = get_user_by_email(db, data.email)
     if user is None:
         raise api_error(400, "otp_invalid", "Incorrect or expired code.")
@@ -130,7 +136,7 @@ def verify_otp(db: Session, data: VerifyOtpRequest, background: BackgroundTasks,
         raise api_error(400, "already_verified", "This email is already verified. Please log in.")
     otp_service.check_otp(db, user, data.code)
     user.is_email_verified = True
-    audit_service.record(db, "email_verified", user.id, ip)
+    audit_service.record(db, "email_verified", user.id, ip, **_client_fields(ip, ua, headers))
     db.commit()
     _send(background, user.email, email_templates.welcome_email(user.profile.full_name))
     return _create_session(db, user, ua)
@@ -143,12 +149,13 @@ def resend_otp(db: Session, email: str, background: BackgroundTasks) -> None:
 
 
 # ---------------------------------------------------------------- login / sessions
-def login(db: Session, data: LoginRequest, background: BackgroundTasks, ip, ua) -> Session_:
+def login(db: Session, data: LoginRequest, background: BackgroundTasks, ip, ua, headers=None) -> Session_:
     user = get_user_by_email(db, data.email)
     # Always run one Argon2 verify so response time doesn't reveal if the email exists.
     ok = verify_password(user.password_hash if user and user.password_hash else DUMMY_HASH, data.password)
     if not user or not ok:
-        audit_service.record(db, "login_failed", user.id if user else None, ip)
+        audit_service.record(db, "login_failed", user.id if user else None, ip, detail=data.email,
+                             **_client_fields(ip, ua, headers))
         db.commit()
         raise api_error(401, "invalid_credentials", "Incorrect email or password.")
     if not user.is_active:
@@ -161,7 +168,7 @@ def login(db: Session, data: LoginRequest, background: BackgroundTasks, ip, ua) 
         raise api_error(403, "email_not_verified", "Please verify your email. We've sent you a code.")
     if password_needs_rehash(user.password_hash):
         user.password_hash = hash_password(data.password)
-    audit_service.record(db, "login", user.id, ip)
+    audit_service.record(db, "login", user.id, ip, **_client_fields(ip, ua, headers))
     return _create_session(db, user, ua)
 
 
@@ -203,7 +210,7 @@ def verify_google_token(credential: str) -> dict:
     )
 
 
-def google_login(db: Session, credential: str, ip, ua, accept_terms: bool = False) -> Session_:
+def google_login(db: Session, credential: str, ip, ua, accept_terms: bool = False, headers=None) -> Session_:
     if not get_settings().google_client_id:
         raise api_error(503, "google_not_configured", "Google sign-in is not configured.")
     try:
@@ -216,6 +223,7 @@ def google_login(db: Session, credential: str, ip, ua, accept_terms: bool = Fals
     sub, email = claims["sub"], claims["email"].lower()
     name = claims.get("name") or email.split("@")[0]
     user = db.scalar(select(User).where(User.google_sub == sub)) or get_user_by_email(db, email)
+    is_new = user is None
     if user is None:
         if not accept_terms:
             raise api_error(422, "terms_required", "Please read and accept the Terms and Conditions to create an account.")
@@ -231,12 +239,16 @@ def google_login(db: Session, credential: str, ip, ua, accept_terms: bool = Fals
     if not user.is_active:
         raise api_error(403, "account_disabled", "This account has been disabled. Contact support.")
     db.flush()
-    audit_service.record(db, "login_google", user.id, ip)
+    fields = _client_fields(ip, ua, headers)
+    if is_new:
+        audit_service.record(db, "register", user.id, ip, detail="google", **fields)
+    audit_service.record(db, "login_google", user.id, ip, **fields)
     return _create_session(db, user, ua)
 
 
 # ---------------------------------------------------------------- password reset
-def forgot_password(db: Session, data: ForgotPasswordRequest, background: BackgroundTasks, ip) -> None:
+def forgot_password(db: Session, data: ForgotPasswordRequest, background: BackgroundTasks, ip,
+                    ua: str | None = None, headers=None) -> None:
     """Silent when the email is unknown, so attackers can't discover accounts."""
     user = get_user_by_email(db, data.email)
     if user is None or not user.is_active:
@@ -261,13 +273,13 @@ def forgot_password(db: Session, data: ForgotPasswordRequest, background: Backgr
             user_id=user.id, token_hash=sha256(token), expires_at=now + timedelta(minutes=s.reset_token_minutes)
         )
     )
-    audit_service.record(db, "password_reset_requested", user.id, ip)
+    audit_service.record(db, "password_reset_requested", user.id, ip, **_client_fields(ip, ua, headers))
     db.commit()
     link = f"{s.frontend_base_url}/auth/reset-password.html?token={token}"
     _send(background, user.email, email_templates.password_reset_email(user.profile.full_name, link))
 
 
-def reset_password(db: Session, data: ResetPasswordRequest, ip) -> None:
+def reset_password(db: Session, data: ResetPasswordRequest, ip, ua: str | None = None, headers=None) -> None:
     rec = db.scalar(select(PasswordResetToken).where(PasswordResetToken.token_hash == sha256(data.token)))
     if rec is None or rec.used_at is not None or rec.expires_at < utcnow():
         raise api_error(400, "invalid_reset_token", "This reset link is invalid or has expired.")
@@ -276,5 +288,5 @@ def reset_password(db: Session, data: ResetPasswordRequest, ip) -> None:
     user.is_email_verified = True  # they proved ownership of the inbox
     rec.used_at = utcnow()
     _revoke_all_sessions(db, user.id)  # log out every device
-    audit_service.record(db, "password_reset", user.id, ip)
+    audit_service.record(db, "password_reset", user.id, ip, **_client_fields(ip, ua, headers))
     db.commit()

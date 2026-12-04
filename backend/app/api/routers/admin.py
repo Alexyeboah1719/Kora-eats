@@ -5,6 +5,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import require_roles
+from app.core import cache
 from app.core.errors import api_error
 from app.core.timeutil import utcnow
 from app.core.uploads import private_dir
@@ -73,6 +74,7 @@ def approve(vendor_id: int, background: BackgroundTasks, force: bool = False, ad
     db.commit()
     subject, html = email_templates.vendor_approved_email(owner.profile.full_name, v.name)
     background.add_task(email_service.send_email, v.contact_email or owner.email, subject, html)
+    cache.invalidate("cat:")
     return MessageResponse(message=f"{v.name} approved.")
 
 
@@ -90,4 +92,5 @@ def reject(vendor_id: int, data: RejectIn, background: BackgroundTasks,
     db.commit()
     subject, html = email_templates.vendor_rejected_email(owner.profile.full_name, v.name, data.reason)
     background.add_task(email_service.send_email, v.contact_email or owner.email, subject, html)
+    cache.invalidate("cat:")
     return MessageResponse(message=f"{v.name} rejected.")

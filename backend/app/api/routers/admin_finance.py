@@ -20,7 +20,7 @@ from app.db.session import get_db
 from app.models.finance import PaystackSettlement, SettlementStatus
 from app.models.riders import DeliveryRider
 from app.models.user import User, UserRole
-from app.services import audit_service, debt_service, finance_service as fs
+from app.services import audit_service, debt_service, export_guard, finance_service as fs
 
 router = APIRouter(prefix="/admin/finance", tags=["admin"], dependencies=[Depends(require_roles(UserRole.ADMIN))])
 Admin = Depends(require_roles(UserRole.ADMIN))
@@ -166,23 +166,23 @@ def customer_debt_adjust(debt_id: int, data: DebtAdjustIn, admin: User = Admin, 
 
 
 # ------------------------------------------------------------------ reports
-@router.get("/reports/{kind}.csv")
+@router.get("/reports/{kind}.csv", dependencies=[Depends(rate_limit("export", 60, 3600))])
 def report(kind: str, days: int = Query(30, ge=1, le=3650), group: str = Query("day", pattern="^(day|week|month)$"),
-           db: Session = Depends(get_db)):
+           admin: User = Admin, db: Session = Depends(get_db)):
     """CSV export built only from verified financial records."""
     csv_text = fs.report_csv(db, kind, days, group)
-    audit_service.record(db, "finance_report_exported", None, detail=f"{kind} {days}d {group} csv")
+    export_guard.record_export(db, admin, f"finance-{kind}", "csv", max(csv_text.count("\n") - 1, 0))
     db.commit()
     return Response(csv_text, media_type="text/csv",
                     headers={"Content-Disposition": f'attachment; filename="kora-{kind}-{days}d.csv"'})
 
 
-@router.get("/reports/{kind}.xlsx")
+@router.get("/reports/{kind}.xlsx", dependencies=[Depends(rate_limit("export", 60, 3600))])
 def report_xlsx(kind: str, days: int = Query(30, ge=1, le=3650), group: str = Query("day", pattern="^(day|week|month)$"),
-                db: Session = Depends(get_db)):
+                admin: User = Admin, db: Session = Depends(get_db)):
     """The same verified-records report as an Excel workbook."""
     data = fs.report_xlsx(db, kind, days, group)
-    audit_service.record(db, "finance_report_exported", None, detail=f"{kind} {days}d {group} xlsx")
+    export_guard.record_export(db, admin, f"finance-{kind}", "xlsx")
     db.commit()
     return Response(data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     headers={"Content-Disposition": f'attachment; filename="kora-{kind}-{days}d.xlsx"'})

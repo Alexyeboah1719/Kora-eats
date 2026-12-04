@@ -11,7 +11,9 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.api.deps import require_roles
+from app.core import cache
 from app.core.errors import api_error
+from app.core.rate_limit import rate_limit
 from app.core.timeutil import utcnow
 from app.db.session import get_db
 from app.models.admin import SupportTicket, TicketStatus
@@ -25,8 +27,9 @@ from app.models.reviews import Review
 from app.models.riders import DeliveryRider
 from app.models.user import User, UserRole
 from app.schemas.auth import MessageResponse
-from app.services import (analytics_service, audit_service, debt_service, email_templates, legal_service,
-                          notification_service, order_service, return_service, review_service, settings_service)
+from app.services import (analytics_service, audit_service, debt_service, email_templates, export_guard,
+                          legal_service, notification_service, order_service, return_service, review_service,
+                          settings_service)
 
 router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(require_roles(UserRole.ADMIN))])
 Admin = Depends(require_roles(UserRole.ADMIN))
@@ -82,6 +85,36 @@ def set_user_active(user_id: str, is_active: bool, admin: User = Depends(require
     audit_service.record(db, "user_activated" if is_active else "user_deactivated", admin.id, detail=f"user={u.id}")
     db.commit()
     return MessageResponse(message="User updated.")
+
+
+class RoleIn(BaseModel):
+    role: str
+
+
+@router.patch("/users/{user_id}/role", response_model=MessageResponse)
+def set_user_role(user_id: str, data: RoleIn, admin: User = Admin, db: Session = Depends(get_db)):
+    """Change a user's role (e.g. promote to ADMIN). Admin accounts themselves can't be changed here."""
+    import uuid
+    try:
+        u = db.get(User, uuid.UUID(user_id))
+    except ValueError:
+        u = None
+    if u is None:
+        raise api_error(404, "not_found", "User not found.")
+    try:
+        new = UserRole(data.role)
+    except ValueError:
+        raise api_error(422, "bad_role", "Unknown role.")
+    if u.id == admin.id:
+        raise api_error(409, "self", "You can't change your own role.")
+    if u.role == UserRole.ADMIN:
+        raise api_error(409, "admin", "Admin accounts can't be changed here.")
+    old = u.role
+    u.role = new
+    audit_service.record(db, "admin_granted" if new == UserRole.ADMIN else "role_changed", admin.id,
+                         detail=f"user={u.email} {old.value}->{new.value}")
+    db.commit()
+    return MessageResponse(message="Role updated.")
 
 
 # ------------------------------------------------------------------ orders
@@ -192,16 +225,19 @@ def categories(db: Session = Depends(get_db)):
 
 
 @router.post("/categories", status_code=201)
-def create_category(data: CategoryIn, db: Session = Depends(get_db)):
+def create_category(data: CategoryIn, admin: User = Admin, db: Session = Depends(get_db)):
     if db.scalar(select(Category.id).where(or_(Category.name == data.name, Category.slug == _slug(data.name)))):
         raise api_error(409, "exists", "A category with that name already exists.")
     c = Category(name=data.name, slug=_slug(data.name), icon=data.icon, sort_order=data.sort_order, is_active=data.is_active)
     db.add(c); db.commit()
+    audit_service.record(db, "category_created", admin.id, detail=data.name)
+    db.commit()
+    cache.invalidate("cat:")
     return _cat(c)
 
 
 @router.put("/categories/{cat_id}")
-def update_category(cat_id: int, data: CategoryIn, db: Session = Depends(get_db)):
+def update_category(cat_id: int, data: CategoryIn, admin: User = Admin, db: Session = Depends(get_db)):
     c = db.get(Category, cat_id)
     if c is None:
         raise api_error(404, "not_found", "Category not found.")
@@ -209,18 +245,24 @@ def update_category(cat_id: int, data: CategoryIn, db: Session = Depends(get_db)
     if clash:
         raise api_error(409, "exists", "A category with that name already exists.")
     c.name, c.slug, c.icon, c.sort_order, c.is_active = data.name, _slug(data.name), data.icon, data.sort_order, data.is_active
+    audit_service.record(db, "category_updated", admin.id, detail=data.name)
     db.commit()
+    cache.invalidate("cat:")
     return _cat(c)
 
 
 @router.delete("/categories/{cat_id}", response_model=MessageResponse)
-def delete_category(cat_id: int, db: Session = Depends(get_db)):
+def delete_category(cat_id: int, admin: User = Admin, db: Session = Depends(get_db)):
     c = db.get(Category, cat_id)
     if c is None:
         raise api_error(404, "not_found", "Category not found.")
     if db.scalar(select(MenuItem.id).where(MenuItem.category_id == c.id).limit(1)) or db.scalar(select(Vendor.id).where(Vendor.category_id == c.id).limit(1)):
         raise api_error(409, "in_use", "This category is in use. Turn it off instead of deleting it.")
-    db.delete(c); db.commit()
+    name = c.name
+    db.delete(c)
+    audit_service.record(db, "category_deleted", admin.id, detail=name)
+    db.commit()
+    cache.invalidate("cat:")
     return MessageResponse(message="Category deleted.")
 
 
@@ -266,13 +308,14 @@ def tickets(status: str | None = None, db: Session = Depends(get_db)):
 
 
 @router.post("/support/{ticket_id}/reply", response_model=MessageResponse)
-def reply_ticket(ticket_id: int, data: ReplyIn, background: BackgroundTasks, admin: User = Depends(require_roles(UserRole.ADMIN)),
+def reply_ticket(ticket_id: int, data: ReplyIn, background: BackgroundTasks, admin: User = Admin,
                  db: Session = Depends(get_db)):
     t = db.get(SupportTicket, ticket_id)
     if t is None:
         raise api_error(404, "not_found", "Ticket not found.")
     t.admin_reply, t.replied_at = data.reply, utcnow()
     t.status = TicketStatus.RESOLVED if data.resolve else TicketStatus.OPEN
+    audit_service.record(db, "support_replied", admin.id, detail=f"ticket={t.id} {t.status.value}")
     u = db.get(User, t.user_id)
     notification_service.notify(db, u.id, "support_reply", "Support replied to you", data.reply[:200], "/support.html",
                                 email=email_templates.notification_email("Reply from KORA EATS support", data.reply, "/support.html", "View conversation"),
@@ -322,31 +365,42 @@ def _csv(name: str, header: list[str], rows) -> StreamingResponse:
                              headers={"Content-Disposition": f'attachment; filename="{name}-{utcnow():%Y%m%d}.csv"'})
 
 
-@router.get("/reports/{kind}.csv")
-def report(kind: str, db: Session = Depends(get_db)):
+@router.get("/reports/{kind}.csv", dependencies=[Depends(rate_limit("export", 60, 3600))])
+def report(kind: str, admin: User = Admin, db: Session = Depends(get_db)):
     if kind == "sales":
         rows = db.execute(select(Order, User.email).join(User, User.id == Order.customer_id).order_by(Order.id.desc()).limit(20000)).unique()
-        return _csv("sales", ["Order", "Date", "Status", "Vendor", "Customer", "Subtotal", "Delivery", "Discount", "Total", "Coupon"],
-                    [(o.code, o.created_at.date(), o.status.value, o.vendor.name, e, o.subtotal, o.delivery_fee, o.discount, o.total, o.coupon_code) for o, e in rows])
-    if kind == "payments":
+        data = [(o.code, o.created_at.date(), o.status.value, o.vendor.name, e, o.subtotal, o.delivery_fee, o.discount, o.total, o.coupon_code) for o, e in rows]
+        header = ["Order", "Date", "Status", "Vendor", "Customer", "Subtotal", "Delivery", "Discount", "Total", "Coupon"]
+    elif kind == "payments":
         rows = db.execute(select(Payment, Order.code).join(Order, Order.id == Payment.order_id).order_by(Payment.id.desc()).limit(20000)).all()
-        return _csv("payments", ["Date", "Order", "Reference", "Provider", "Method", "Amount", "Currency", "Status"],
-                    [(p.created_at.date(), c, p.reference, p.provider, p.method, p.amount, p.currency, p.status.value) for p, c in rows])
-    if kind == "vendors":
+        data = [(p.created_at.date(), c, p.reference, p.provider, p.method, p.amount, p.currency, p.status.value) for p, c in rows]
+        header = ["Date", "Order", "Reference", "Provider", "Method", "Amount", "Currency", "Status"]
+    elif kind == "vendors":
         agg = {r[0]: r for r in db.execute(select(Order.vendor_id, func.count(), func.coalesce(func.sum(Order.subtotal), 0)).where(
             Order.status.in_(analytics_service.COUNTED)).group_by(Order.vendor_id)).all()}
-        return _csv("vendors", ["Vendor", "Status", "Orders", "Food sales", "Rating", "Reviews"],
-                    [(v.name, v.approval_status.value, agg.get(v.id, (0, 0, 0))[1], agg.get(v.id, (0, 0, 0))[2], round(v.rating_avg, 2), v.rating_count)
-                     for v in db.scalars(select(Vendor).order_by(Vendor.name)).unique()])
-    raise api_error(404, "not_found", "Unknown report. Use sales, payments or vendors.")
+        data = [(v.name, v.approval_status.value, agg.get(v.id, (0, 0, 0))[1], agg.get(v.id, (0, 0, 0))[2], round(v.rating_avg, 2), v.rating_count)
+                for v in db.scalars(select(Vendor).order_by(Vendor.name)).unique()]
+        header = ["Vendor", "Status", "Orders", "Food sales", "Rating", "Reviews"]
+    else:
+        raise api_error(404, "not_found", "Unknown report. Use sales, payments or vendors.")
+    export_guard.record_export(db, admin, kind, "csv", len(data))
+    db.commit()
+    return _csv(kind, header, data)
 
 
 # ------------------------------------------------------------------ audit log + settings
 @router.get("/audit")
-def audit(limit: int = Query(100, le=500), db: Session = Depends(get_db)):
+def audit(limit: int = Query(100, le=500), q: str | None = Query(None, max_length=120),
+          db: Session = Depends(get_db)):
+    stmt = select(AuditLog).order_by(AuditLog.created_at.desc()).limit(limit)
+    if q:
+        like = f"%{q.strip()}%"
+        user_ids = select(User.id).where(User.email.ilike(like))
+        stmt = stmt.where((AuditLog.user_id.in_(user_ids)) | (AuditLog.detail.ilike(like)))
     emails = dict(db.execute(select(User.id, User.email)).all())
-    return [{"at": a.created_at.isoformat(), "action": a.action, "user": emails.get(a.user_id), "ip": a.ip_address, "detail": a.detail}
-            for a in db.scalars(select(AuditLog).order_by(AuditLog.created_at.desc()).limit(limit))]
+    return [{"at": a.created_at.isoformat(), "action": a.action, "user": emails.get(a.user_id), "ip": a.ip_address,
+             "device": a.device, "location": a.location, "detail": a.detail}
+            for a in db.scalars(stmt)]
 
 
 @router.get("/settings")

@@ -63,9 +63,9 @@ def test_the_whole_journey(client, make_user, login, make_rider, db):
         assert cook.post(f"/api/vendor/orders/{order['id']}/status", json={"status": st}).status_code == 200, st
     rider_c = login(rider_user)
     assert "Recommended for you" in titles(db, rider_user)
-    listing = rider_c.get("/api/rider/available").json()
-    assert listing[0]["recommended"] is True and listing[0]["smart"]["delivery_eta_minutes"] >= 1
-    for step in ("accept", "pickup", "out-for-delivery", "arrived", "delivered"):
+    mine = rider_c.get("/api/rider/deliveries").json()                     # auto-dispatch already assigned it to our rider
+    assert any(d["order_id"] == order["id"] for d in mine)
+    for step in ("pickup", "out-for-delivery", "arrived", "delivered"):   # no "accept": the assignment IS the accept
         assert rider_c.post(f"/api/rider/deliveries/{order['id']}/{step}").status_code == 200, step
     assert kofi.get(f"/api/orders/{order['id']}").json()["status"] == "DELIVERED"
     assert rider_c.get("/api/rider/earnings").json()["all_time"] > 0

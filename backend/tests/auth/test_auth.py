@@ -6,6 +6,7 @@ from app.api.deps import require_roles
 from app.core.config import get_settings
 from app.core.timeutil import utcnow
 from datetime import timedelta
+from app.models.audit import AuditLog
 from app.models.auth import EmailVerification, RefreshToken
 from app.models.user import User, UserRole
 from app.services import auth_service
@@ -149,6 +150,48 @@ def test_login_rate_limited(client, emails, verified_user):
     codes = [client.post("/api/auth/login", json={"email": "ama@example.com", "password": "Wrong12345"}).status_code
              for _ in range(11)]
     assert codes[:10] == [401] * 10 and codes[10] == 429
+
+
+IPHONE_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 "
+             "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1")
+
+
+def _latest(db, action):
+    return db.scalar(select(AuditLog).where(AuditLog.action == action)
+                     .order_by(AuditLog.created_at.desc()))
+
+
+def test_logins_and_signups_record_device(client, emails, verified_user, db):
+    # Registration
+    reg = _latest(db, "register")
+    assert reg is not None and str(reg.user_id) == verified_user["id"]
+    # Successful login with a recognisable device
+    client.post("/api/auth/logout")
+    r = client.post("/api/auth/login", json={"email": "ama@example.com", "password": PASSWORD},
+                    headers={"user-agent": IPHONE_UA})
+    assert r.status_code == 200
+    ok = _latest(db, "login")
+    assert ok.device and "iPhone" in ok.device
+    # Failed login records the device too, plus the attempted email
+    client.post("/api/auth/logout")
+    r = client.post("/api/auth/login", json={"email": "ama@example.com", "password": "Wrong12345"},
+                    headers={"user-agent": IPHONE_UA})
+    assert r.status_code == 401
+    bad = _latest(db, "login_failed")
+    assert bad.device and "iPhone" in bad.device and bad.detail == "ama@example.com"
+
+
+def test_user_sees_own_login_activity(client, emails, verified_user):
+    client.post("/api/auth/login", json={"email": "ama@example.com", "password": "Wrong12345"})
+    r = client.get("/api/auth/login-activity")
+    assert r.status_code == 200
+    rows = r.json()
+    actions = [a["action"] for a in rows]
+    assert "login_failed" in actions and "register" in actions and "email_verified" in actions
+    assert rows[0]["action"] == "login_failed"          # newest first
+    assert all({"at", "device", "location", "ip"} <= set(a) for a in rows)
+    client.post("/api/auth/logout")
+    assert client.get("/api/auth/login-activity").status_code == 401
 
 
 # ---------------------------------------------------------------- roles

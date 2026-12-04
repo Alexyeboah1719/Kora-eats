@@ -89,6 +89,8 @@ def test_forged_forwarded_header_cannot_dodge_limits_unless_proxy_is_trusted(cli
 
 # ---------------------------------------------------------------- errors never leak internals
 def test_unhandled_errors_are_generic(world, monkeypatch, caplog):
+    from app.core import cache
+    cache.invalidate()                                   # catalog responses may be cached from earlier tests
     def boom(db):
         raise RuntimeError("secret database detail postgres://user:pw@host")
     monkeypatch.setattr(catalog_service, "list_categories", boom)
@@ -116,7 +118,7 @@ def test_production_refuses_unsafe_config(override, message):
 
 
 def test_production_accepts_a_safe_config():
-    assert Settings(**BASE).cookie_secure is True
+    assert Settings(_env_file=None, **BASE).cookie_secure is True        # _env_file=None: local .env must not leak in
 
 
 def test_email_bodies_are_not_logged_in_production(monkeypatch, caplog):

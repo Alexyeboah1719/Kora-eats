@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import require_roles
 from app.api.routers.vendor import require_vendor
+from app.core import cache
 from app.core.errors import api_error
 from app.db.session import get_db
 from app.models.catalog import MenuItem, Promotion, Vendor
@@ -95,6 +96,7 @@ def _save_promo(db: Session, v: Vendor, data: PromotionIn, p: Promotion | None =
         setattr(p, k, _aware(val) if k in ("starts_at", "ends_at") else val)
     db.add(p)
     db.commit()
+    cache.invalidate("cat:")
     return p
 
 
@@ -117,6 +119,7 @@ def update_promotion(promo_id: int, data: PromotionIn, v: Vendor = Depends(requi
 def delete_promotion(promo_id: int, v: Vendor = Depends(require_vendor), db: Session = Depends(get_db)):
     db.delete(_own_promo(db, v, promo_id))
     db.commit()
+    cache.invalidate("cat:")
     return MessageResponse(message="Promotion deleted.")
 
 
@@ -163,4 +166,5 @@ def admin_toggle_promotion(promo_id: int, is_active: bool, db: Session = Depends
         raise api_error(404, "not_found", "Promotion not found.")
     p.is_active = is_active
     db.commit()
+    cache.invalidate("cat:")
     return MessageResponse(message="Promotion updated.")

@@ -6,6 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
+from app.core import cache
 from app.core.errors import api_error
 from app.core.uploads import save_private_document, save_public_image
 from app.db.session import get_db
@@ -114,6 +115,7 @@ def delete_document(doc_id: int, v: Vendor = Depends(owned_vendor), db: Session 
 def upload_logo(file: UploadFile = File(...), v: Vendor = Depends(owned_vendor), db: Session = Depends(get_db)):
     v.logo_url = save_public_image(file)
     db.commit()
+    cache.invalidate("cat:")
     return _out(v)
 
 
@@ -121,6 +123,7 @@ def upload_logo(file: UploadFile = File(...), v: Vendor = Depends(owned_vendor),
 def upload_cover(file: UploadFile = File(...), v: Vendor = Depends(owned_vendor), db: Session = Depends(get_db)):
     v.cover_url = save_public_image(file)
     db.commit()
+    cache.invalidate("cat:")
     return _out(v)
 
 
@@ -136,6 +139,7 @@ def update_me(data: VendorProfileIn, v: Vendor = Depends(require_vendor), db: Se
     for k, val in data.model_dump(exclude={"business_type"}).items():     # the seller type is fixed once approved (ask support to change it)
         setattr(v, k, val)
     db.commit()
+    cache.invalidate("cat:")
     return _out(v)
 
 
@@ -143,6 +147,7 @@ def update_me(data: VendorProfileIn, v: Vendor = Depends(require_vendor), db: Se
 def set_open(is_open: bool, v: Vendor = Depends(require_vendor), db: Session = Depends(get_db)):
     v.is_open = is_open
     db.commit()
+    cache.invalidate("cat:")
     return _out(v)
 
 
@@ -159,6 +164,7 @@ def set_hours(hours: list[HourIn], v: Vendor = Depends(require_vendor), db: Sess
     db.flush()
     v.hours.extend(VendorHour(**h.model_dump()) for h in hours)
     db.commit()
+    cache.invalidate("cat:")
     return sorted(v.hours, key=lambda h: h.weekday)
 
 
@@ -181,6 +187,7 @@ def add_item(data: MenuItemIn, v: Vendor = Depends(require_vendor), db: Session 
     it = MenuItem(vendor_id=v.id, **data.model_dump())
     db.add(it)
     db.commit()
+    cache.invalidate("cat:")
     return it
 
 
@@ -191,6 +198,7 @@ def edit_item(item_id: int, data: MenuItemIn, v: Vendor = Depends(require_vendor
     for k, val in data.model_dump().items():
         setattr(it, k, val)
     db.commit()
+    cache.invalidate("cat:")
     return it
 
 
@@ -199,6 +207,7 @@ def set_availability(item_id: int, is_available: bool, v: Vendor = Depends(requi
     it = _own_item(db, v, item_id)
     it.is_available = is_available
     db.commit()
+    cache.invalidate("cat:")
     return it
 
 
@@ -207,6 +216,7 @@ def item_image(item_id: int, file: UploadFile = File(...), v: Vendor = Depends(r
     it = _own_item(db, v, item_id)
     it.image_url = save_public_image(file)
     db.commit()
+    cache.invalidate("cat:")
     return it
 
 
@@ -215,6 +225,7 @@ def delete_item(item_id: int, v: Vendor = Depends(require_vendor), db: Session =
     it = _own_item(db, v, item_id)
     db.delete(it)
     db.commit()
+    cache.invalidate("cat:")
     return MessageResponse(message="Menu item deleted.")
 
 

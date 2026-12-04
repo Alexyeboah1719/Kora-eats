@@ -18,7 +18,8 @@ def admin(make_user, login):
 
 ADMIN_GETS = ["/api/admin/overview", "/api/admin/users", "/api/admin/orders", "/api/admin/payments", "/api/admin/categories",
               "/api/admin/reviews", "/api/admin/support", "/api/admin/audit", "/api/admin/settings", "/api/admin/reports/sales.csv",
-              "/api/admin/coupons", "/api/admin/promotions", "/api/admin/vendors", "/api/admin/riders"]
+              "/api/admin/coupons", "/api/admin/promotions", "/api/admin/vendors", "/api/admin/riders",
+              "/api/admin/performance", "/api/admin/request-logs"]
 
 
 @pytest.mark.parametrize("path", ADMIN_GETS)
@@ -87,6 +88,53 @@ def test_admin_orders_and_override(world, shopper, place_order, admin, db):
     assert "Refund issued" in titles(db, shopper.user)
     assert admin.get(f"/api/admin/orders/{o['id']}").json()["history"][-1]["note"] == "Refunded via MoMo dashboard"
     assert "admin_order_status" in [a["action"] for a in admin.get("/api/admin/audit").json()]
+
+
+def test_audit_log_exposes_device_location_and_time(client, admin):
+    client.post("/api/auth/login", json={"email": "nobody@example.com", "password": "Wrong12345"})
+    rows = admin.get("/api/admin/audit").json()
+    bad = next(a for a in rows if a["action"] == "login_failed")
+    assert bad["at"] and "device" in bad and "location" in bad and bad["device"]
+    # The q filter finds activity by the attempted email even when no account exists
+    filtered = admin.get("/api/admin/audit", params={"q": "nobody@example.com"}).json()
+    assert filtered and all("nobody@example.com" in (a["user"] or a["detail"] or "") for a in filtered)
+
+
+def test_admin_role_changes_are_audited(shopper, admin, make_user):
+    uid = str(shopper.user.id)
+    r = admin.patch(f"/api/admin/users/{uid}/role", json={"role": "ADMIN"})
+    assert r.status_code == 200
+    assert "admin_granted" in [a["action"] for a in admin.get("/api/admin/audit").json()]
+    # Once an admin, the account can't be changed through the dashboard
+    assert admin.patch(f"/api/admin/users/{uid}/role", json={"role": "CUSTOMER"}).status_code == 409
+    # No self role changes, no bogus roles
+    me = str(admin.user.id)
+    assert admin.patch(f"/api/admin/users/{me}/role", json={"role": "CUSTOMER"}).status_code == 409
+    assert admin.patch(f"/api/admin/users/{uid}/role", json={"role": "NOPE"}).status_code == 422
+    # A normal role change is audited as role_changed
+    rider = make_user("rider2@example.com", UserRole.CUSTOMER, "Rider Two")
+    assert admin.patch(f"/api/admin/users/{rider.id}/role", json={"role": "RIDER"}).status_code == 200
+    assert "role_changed" in [a["action"] for a in admin.get("/api/admin/audit").json()]
+
+
+def test_monitoring_tracks_requests_and_performance(admin):
+    admin.get("/api/admin/overview")                       # generate some traffic first
+    admin.get("/api/admin/payments")
+    perf = admin.get("/api/admin/performance").json()
+    assert perf["totals"]["requests"] >= 2
+    assert {"avg_ms", "p95_ms", "errors_5xx", "slow_requests"} <= set(perf["totals"])
+    assert perf["series"] and perf["top_paths"] and "system" in perf
+
+    logs = admin.get("/api/admin/request-logs").json()
+    assert logs["total"] >= 2
+    row = logs["rows"][0]
+    assert {"user", "role", "method", "path", "status", "ms", "at", "ip"} <= set(row)
+    assert row["role"] == "ADMIN" and row["user"] == "admin@example.com"
+
+    mine = admin.get("/api/admin/request-logs", params={"q": "admin@example.com"}).json()
+    assert mine["total"] >= 1 and all(r["user"] == "admin@example.com" for r in mine["rows"])
+    by_path = admin.get("/api/admin/request-logs", params={"path": "/api/admin/overview"}).json()
+    assert by_path["total"] >= 1
 
 
 def test_payments_list(shopper, place_order, admin):
@@ -178,3 +226,73 @@ def test_settings_change_delivery_pricing(world, shopper, admin, db, monkeypatch
     monkeypatch.setattr(s, "delivery_base_fee", 5.0)
     assert settings_service.load_overrides(db) >= 1 and s.delivery_base_fee == 8.0                              # survives restarts
     assert admin.put("/api/admin/settings/delivery_base_fee", json={"value": 5}).status_code == 200
+
+
+# ---------------------------------------------------------------- authorization sweep
+def test_every_admin_route_rejects_non_admins(client, shopper):
+    """No /api/admin/* route may be reachable anonymously or by a non-admin, whatever the method."""
+    import re
+    from app.core.rate_limit import limiter
+    from app.main import app
+    limiter.reset()
+    routes = set()
+    for r in app.routes:
+        path = getattr(r, "path", "")
+        if not path.startswith("/api/admin"):
+            continue
+        for method in (getattr(r, "methods", None) or {"GET"}) - {"HEAD", "OPTIONS"}:
+            routes.add((method, re.sub(r"\{[^}/]+\}", "1", path)))
+    assert len(routes) > 30
+    for method, path in sorted(routes):
+        kw = {"json": {}} if method in {"POST", "PUT", "PATCH"} else {}
+        assert client.request(method, path, **kw).status_code == 401, f"{method} {path} allowed anonymously"
+        assert shopper.request(method, path, **kw).status_code == 403, f"{method} {path} allowed a customer"
+
+
+def test_exports_are_audited_and_unusual_volume_alerts(admin, db):
+    """Every export records who/what/how-many rows; crossing the hourly threshold alerts all admins."""
+    from sqlalchemy import func
+    from app.models.audit import AuditLog
+    from app.models.notifications import Notification
+    from app.services import export_guard
+    u = admin.user
+
+    assert admin.get("/api/admin/reports/sales.csv").status_code == 200
+    row = db.scalar(select(AuditLog).where(AuditLog.action == "data_exported").order_by(AuditLog.id.desc()))
+    assert row.user_id == u.id and row.detail.startswith("sales.csv") and "rows=" in row.detail
+
+    for _ in range(export_guard.HOURLY_EXPORT_LIMIT):
+        export_guard.record_export(db, u, "sales", "csv", 10)
+    db.commit()
+    n_exported = db.scalar(select(func.count()).select_from(AuditLog).where(
+        AuditLog.action == "data_exported", AuditLog.user_id == u.id))
+    assert n_exported == export_guard.HOURLY_EXPORT_LIMIT + 1                     # http export + manual calls
+    assert db.scalar(select(func.count()).select_from(AuditLog).where(
+        AuditLog.action == "export_volume_alert", AuditLog.user_id == u.id)) == 1
+    assert db.scalar(select(func.count()).select_from(Notification).where(
+        Notification.user_id == u.id, Notification.type == "export_alert")) == 1
+
+
+def test_abuse_scan_detects_attacks_and_dedupes(admin, db):
+    """Failed-login bursts and scraping trip admin alerts — once per cooldown, not every cycle."""
+    from sqlalchemy import func
+    from app.models.audit import AuditLog
+    from app.models.monitoring import RequestLog
+    from app.models.notifications import Notification
+    from app.services import abuse_guard
+    u = admin.user
+
+    for i in range(abuse_guard.FAILED_LOGINS_PER_IP):
+        db.add(AuditLog(action="login_failed", ip_address="203.0.113.9", detail=f"victim{i}@example.com"))
+    for _ in range(abuse_guard.REQUESTS_PER_IP):
+        db.add(RequestLog(request_id="t", method="GET", path="/api/home", status_code=200, duration_ms=1,
+                          ip_address="198.51.100.7"))
+    db.commit()
+
+    fired = abuse_guard.scan(db)
+    assert fired >= 2                                       # login burst + scraper (+ scraper_path shares the path)
+    kinds = {r.detail.split(" ")[0] for r in db.scalars(select(AuditLog).where(AuditLog.action == "abuse_alert"))}
+    assert "login_failures:203.0.113.9" in kinds and "scraper:198.51.100.7" in kinds
+    assert db.scalar(select(func.count()).select_from(Notification).where(
+        Notification.user_id == u.id, Notification.type == "security_alert")) == fired
+    assert abuse_guard.scan(db) == 0                        # cooldown: nothing new fires

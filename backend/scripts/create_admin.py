@@ -12,6 +12,7 @@ from app.core.security import hash_password
 from app.db.session import SessionLocal
 from app.models.user import User, UserProfile, UserRole
 from app.schemas.auth import Email, check_password_strength
+from app.services import audit_service
 from app.services.auth_service import get_user_by_email
 
 
@@ -45,6 +46,8 @@ def main() -> None:
         user.role = UserRole.ADMIN
         user.is_email_verified = True
         user.is_active = True
+        db.flush()
+        audit_service.record(db, "admin_created", user.id, detail="via create_admin script")
         db.commit()
     print(f"ADMIN ready: {email}")
 

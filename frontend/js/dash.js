@@ -55,7 +55,7 @@ const Dash = (() => {
     });
     
     document.getElementById("dash-logout").addEventListener("click", async (e) => { e.preventDefault(); await App.api("/auth/logout", { method: "POST" }); location.assign("/auth/login.html"); });
-    if (window.PWA) PWA.init();        // dashboards don't use mountShell: register the service worker here too (install + push)
+    if (typeof PWA !== "undefined") PWA.init();        // dashboards don't use mountShell: register the service worker here too (install + push)
     let current = null;
     async function show() {
       const id = location.hash.slice(1) || sections[0].id;
@@ -99,7 +99,7 @@ const Dash = (() => {
         modal = new bootstrap.Modal(el);   // throws if the Bootstrap CDN script didn't load
       } catch (_) {
         wrap.remove();
-        if (window.UI && UI.toast) UI.toast("Couldn't open the form — please reload the page and try again.", "error");
+        if (typeof UI !== "undefined" && UI.toast) UI.toast("Couldn't open the form — please reload the page and try again.", "error");
         return resolve(null);
       }
       let done = false;

@@ -24,6 +24,7 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import api_error
 from app.core.money import cedis
+from app.core.redact import mask_sensitive
 from app.core.timeutil import utcnow
 from app.models.finance import REFUND_REASON_LABELS, RefundRequest, RefundReason, RefundRoute, RefundStatus
 from app.models.orders import Order, OrderStatus as S
@@ -227,7 +228,7 @@ def approve(db: Session, r: RefundRequest, admin: User, amount: Decimal | None =
     except ProviderError as e:
         logger.error("refund %s refused by Paystack: %s", r.reference, e)
         r.status = RefundStatus.FAILED
-        r.paystack_failure_reason = str(e)[:300]
+        r.paystack_failure_reason = mask_sensitive(e)[:300]
     db.flush()
     return r
 

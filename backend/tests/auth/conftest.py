@@ -9,6 +9,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.core.config import get_settings
 from app.core.rate_limit import limiter
+from app.db import session as db_session
 from app.db.base import Base
 from app.db.session import get_db
 from app.main import app
@@ -64,6 +65,9 @@ def client(db, test_engine, emails, monkeypatch):
     limiter.reset()
 
     Session = sessionmaker(bind=test_engine, autoflush=False, expire_on_commit=False)
+    # Request tracking (middleware) and error auditing open their own sessions via
+    # SessionLocal — point it at the test DB too, or they'd write to the dev database.
+    monkeypatch.setattr(db_session, "SessionLocal", Session)
 
     def override():  # a fresh session per request, exactly like production
         with Session() as session:

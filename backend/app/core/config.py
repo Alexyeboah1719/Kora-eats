@@ -94,6 +94,7 @@ class Settings(BaseSettings):
     vapid_subject: str = "mailto:admin@example.com"
     csp_mode: str = "report-only"         # off | report-only | enforce  (applies in production)
     api_rate_limit_per_minute: int = 300  # global per-IP limit for /api
+    redis_url: str = ""                   # e.g. redis://host:6379/0 — enables shared rate limiting + survives restarts; empty = per-process memory
     trusted_proxy_hops: int = 0           # 1 when behind ONE reverse proxy/load balancer (Render, Fly, Nginx...)
     db_pool_size: int = 5
     db_max_overflow: int = 10

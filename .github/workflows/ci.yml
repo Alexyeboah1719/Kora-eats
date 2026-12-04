@@ -18,7 +18,9 @@ jobs:
         with: { python-version: "3.12", cache: pip, cache-dependency-path: backend/requirements.txt }
       - uses: actions/setup-node@v4
         with: { node-version: 20 }
-      - run: pip install -r backend/requirements.txt ruff
+      - run: pip install -r backend/requirements.txt ruff pip-audit
+      - name: Dependency vulnerability audit
+        run: cd backend && pip-audit -r requirements.txt
       - name: Lint (real bugs only)
         run: cd backend && ruff check .
       - name: Migrations apply cleanly and match the models

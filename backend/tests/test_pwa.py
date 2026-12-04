@@ -80,7 +80,7 @@ def test_service_worker_never_caches_private_data():
     assert set(res["private"]) == {"network-only"}                                  # nothing private is ever stored
     assert set(res["public"]) == {"network-first-api"}
     assert res["post"] == "network-only" and res["tiles"] == "network-only"
-    assert res["page"] == "network-first-page" and res["asset"] == "stale-while-revalidate" and res["cdn"] == "stale-while-revalidate"
+    assert res["page"] == "network-first-page" and res["asset"] == "network-first-static" and res["cdn"] == "stale-while-revalidate"
     assert res["stranger"] == "network-only"
 
 

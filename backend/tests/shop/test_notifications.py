@@ -77,7 +77,8 @@ def test_notification_api(shopper, place_order, db, make_user, login):
 SUB = {"endpoint": "https://push.example.com/abc123456", "keys": {"p256dh": "k" * 40, "auth": "a" * 20}}
 
 
-def test_push_subscription_api(client, shopper, db):
+def test_push_subscription_api(client, shopper, db, monkeypatch):
+    monkeypatch.setattr(get_settings(), "vapid_public_key", "")        # .env may carry real keys; this test needs "not configured"
     assert client.get("/api/notifications/push/public-key").json() == {"public_key": None}      # not configured
     assert shopper.post("/api/notifications/push/subscribe", json=SUB).status_code == 200
     assert shopper.post("/api/notifications/push/subscribe", json=SUB).status_code == 200         # idempotent
@@ -89,6 +90,8 @@ def test_push_subscription_api(client, shopper, db):
 
 
 def test_push_is_logged_without_vapid_and_sent_with_it(shopper, db, monkeypatch, caplog):
+    monkeypatch.setattr(get_settings(), "vapid_private_key", "")       # start from "not configured" regardless of .env
+    monkeypatch.setattr(get_settings(), "vapid_public_key", "")
     shopper.post("/api/notifications/push/subscribe", json=SUB)
     subs = [{"endpoint": SUB["endpoint"], "p256dh": "k" * 40, "auth": "a" * 20}]
     with caplog.at_level("WARNING"):

@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import get_current_user, get_optional_user
 from app.core.errors import api_error
 from app.core.rate_limit import rate_limit
+from app.core.redact import mask_sensitive
 from app.core.timeutil import utcnow
 from app.db.session import get_db
 from app.models.ai import AiConversation, CustomerPreference, RecommendationEvent
@@ -33,7 +34,7 @@ def _clean(values, allowed, what):
     try:
         return tx.clean(values, allowed)
     except ValueError as e:
-        raise api_error(422, "bad_option", str(e))
+        raise api_error(422, "bad_option", mask_sensitive(e))
 
 
 def _cravings(values: list[str]) -> list[str]:

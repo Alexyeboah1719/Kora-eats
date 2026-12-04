@@ -1,6 +1,6 @@
 from fastapi import APIRouter
 
-from app.api.routers import admin, admin_ai, admin_commission, admin_dispatch, admin_finance, admin_wallet, legal, refunds, wallet, admin_manage, admin_riders, ai, auth, cart, catalog, customer, data_retention, groups, health, notifications, orders, payments, promos, recommend, reviews, rider, security, share, support, vendor, vendor_intel, vendor_orders
+from app.api.routers import admin, admin_ai, admin_commission, admin_dispatch, admin_finance, admin_monitor, admin_wallet, legal, refunds, wallet, admin_manage, admin_riders, ai, auth, cart, catalog, customer, data_retention, groups, health, notifications, orders, payments, promos, recommend, reviews, rider, security, share, support, vendor, vendor_intel, vendor_orders
 
 api_router = APIRouter(prefix="/api")
 api_router.include_router(health.router)
@@ -24,6 +24,7 @@ api_router.include_router(admin_dispatch.router)
 api_router.include_router(admin_ai.router)
 api_router.include_router(admin_wallet.router)
 api_router.include_router(admin_finance.router)
+api_router.include_router(admin_monitor.router)
 api_router.include_router(refunds.router)
 api_router.include_router(refunds.admin_router)
 api_router.include_router(admin_commission.router)

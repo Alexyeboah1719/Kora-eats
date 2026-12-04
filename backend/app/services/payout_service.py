@@ -20,6 +20,7 @@ from app.core import ghana
 from app.core.config import get_settings
 from app.core.errors import api_error
 from app.core.money import cedis
+from app.core.redact import mask_sensitive
 from app.core.timeutil import utcnow
 from app.models.admin import SystemSetting
 from app.models.catalog import ApprovalStatus, Vendor
@@ -230,7 +231,7 @@ def dispatch(db: Session, w: Withdrawal, background: BackgroundTasks | None = No
         return                                                              # NOT refunded: it may have been sent. The reconcile job will find out.
     except ProviderError as e:
         logger.error("transfer %s was refused: %s", w.reference, e)
-        apply_result(db, w, TransferResult("FAILED", None, str(e)[:250]), background)
+        apply_result(db, w, TransferResult("FAILED", None, mask_sensitive(e)[:250]), background)
         return
     apply_result(db, w, result, background)
 
