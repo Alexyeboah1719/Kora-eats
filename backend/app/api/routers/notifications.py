@@ -1,17 +1,21 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
 from app.core.config import get_settings
 from app.core.errors import api_error
 from app.db.session import get_db
-from app.models.notifications import Notification, PushSubscription
+from app.models.notifications import Notification, NotificationPreference, PushSubscription
 from app.models.user import User
 from app.schemas.auth import MessageResponse
+from app.services.notification_service import CATEGORIES, CATEGORY_COLUMNS
 
 router = APIRouter(prefix="/notifications", tags=["notifications"])
+
+def _prefs_out(p: NotificationPreference | None) -> dict:
+    return {c: (getattr(p, CATEGORY_COLUMNS[c]) if p else True) for c in CATEGORIES}
 
 
 class PushKeys(BaseModel):
@@ -22,6 +26,15 @@ class PushKeys(BaseModel):
 class PushIn(BaseModel):
     endpoint: str = Field(min_length=10, max_length=2000, pattern=r"^https://")
     keys: PushKeys
+
+
+class PrefsIn(BaseModel):
+    orders: bool | None = None
+    delivery: bool | None = None
+    payments: bool | None = None
+    account: bool | None = None
+    promotions: bool | None = None
+    recommendations: bool | None = None
 
 
 def _out(n: Notification) -> dict:
@@ -68,20 +81,82 @@ def push_public_key():
 
 
 @router.post("/push/subscribe", response_model=MessageResponse)
-def subscribe(data: PushIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def subscribe(data: PushIn, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    device = (request.headers.get("user-agent") or "")[:200] or None
     sub = db.scalar(select(PushSubscription).where(PushSubscription.endpoint == data.endpoint))
     if sub is None:
-        db.add(PushSubscription(user_id=user.id, endpoint=data.endpoint, p256dh=data.keys.p256dh, auth=data.keys.auth))
-    else:   # same device, possibly a different account now
+        db.add(PushSubscription(user_id=user.id, endpoint=data.endpoint, p256dh=data.keys.p256dh,
+                                auth=data.keys.auth, device_info=device))
+    else:   # same device, possibly a different account now — reactivate and refresh keys
         sub.user_id, sub.p256dh, sub.auth = user.id, data.keys.p256dh, data.keys.auth
+        sub.device_info, sub.is_active = device or sub.device_info, True
     db.commit()
     return MessageResponse(message="Push notifications enabled.")
 
 
+@router.get("/push/devices")
+def push_devices(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """The devices currently registered for push on this account."""
+    rows = db.scalars(select(PushSubscription).where(
+        PushSubscription.user_id == user.id, PushSubscription.is_active.is_(True))
+        .order_by(PushSubscription.id.desc())).all()
+    return [{"id": s.id, "device_info": s.device_info, "created_at": s.created_at.isoformat()} for s in rows]
+
+
 @router.post("/push/unsubscribe", response_model=MessageResponse)
 def unsubscribe(endpoint: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Turns alerts off on this device but keeps the row (is_active=False) so the device
+    list stays accurate; resubscribing reactivates it."""
     sub = db.scalar(select(PushSubscription).where(PushSubscription.endpoint == endpoint, PushSubscription.user_id == user.id))
     if sub:
-        db.delete(sub)
+        sub.is_active = False
         db.commit()
     return MessageResponse(message="Push notifications disabled.")
+
+
+@router.delete("/push/devices/{device_id}", response_model=MessageResponse)
+def remove_device(device_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    sub = db.scalar(select(PushSubscription).where(PushSubscription.id == device_id, PushSubscription.user_id == user.id))
+    if sub is None:
+        raise api_error(404, "not_found", "Device not found.")
+    db.delete(sub)
+    db.commit()
+    return MessageResponse(message="Device removed.")
+
+
+# ------------------------------------------------------------------ preferences + deletion
+@router.get("/preferences")
+def get_preferences(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Category toggles. Security alerts are always on and not listed here."""
+    return {"preferences": _prefs_out(db.get(NotificationPreference, user.id)),
+            "security_always_on": True}
+
+
+@router.put("/preferences")
+def set_preferences(data: PrefsIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    p = db.get(NotificationPreference, user.id) or NotificationPreference(user_id=user.id)
+    for cat, col in CATEGORY_COLUMNS.items():
+        v = getattr(data, cat)
+        if v is not None:
+            setattr(p, col, v)
+    db.add(p)
+    db.commit()
+    return {"preferences": _prefs_out(p), "security_always_on": True}
+
+
+@router.delete("/{notification_id}", response_model=MessageResponse)
+def delete_notification(notification_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    n = db.scalar(select(Notification).where(Notification.id == notification_id, Notification.user_id == user.id))
+    if n is None:
+        raise api_error(404, "not_found", "Notification not found.")
+    db.delete(n)
+    db.commit()
+    return MessageResponse(message="Notification deleted.")
+
+
+@router.delete("", response_model=MessageResponse)
+def clear_notifications(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Clears the whole notification centre for this user."""
+    db.execute(delete(Notification).where(Notification.user_id == user.id))
+    db.commit()
+    return MessageResponse(message="All notifications cleared.")

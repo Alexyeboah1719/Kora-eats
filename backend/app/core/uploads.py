@@ -81,10 +81,20 @@ def clean_image(data: bytes) -> tuple[bytes, str]:
     return out.getvalue(), kind
 
 
-def save_public_image(file: UploadFile) -> str:
-    """Returns a URL like /uploads/ab12....jpg (safe to show to anyone). The stored file is a clean re-encoding."""
+CONTENT_TYPES = {"jpg": "image/jpeg", "png": "image/png", "webp": "image/webp"}
+
+
+def save_public_image(file: UploadFile, db=None) -> str:
+    """Returns a URL safe to show to anyone. With a session, bytes go to Postgres
+    (/api/img/<id>) so they survive redeploys; without one, legacy /uploads/ disk path."""
     data, _ = _read_checked(file, IMAGE_TYPES)
     data, kind = clean_image(data)
+    if db is not None:
+        from app.models.files import StoredImage
+        img = StoredImage(data=data, content_type=CONTENT_TYPES[kind])
+        db.add(img)
+        db.flush()
+        return f"/api/img/{img.id}"
     name = f"{uuid.uuid4().hex}.{kind}"
     (public_dir() / name).write_bytes(data)
     return f"/uploads/{name}"

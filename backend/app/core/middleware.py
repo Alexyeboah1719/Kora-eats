@@ -37,11 +37,11 @@ def csp_policy() -> str:
     """Only our own files plus the CDNs/services this app really uses."""
     return "; ".join([
         "default-src 'self'",
-        "script-src 'self' https://cdn.jsdelivr.net https://accounts.google.com",
+        "script-src 'self' https://cdn.jsdelivr.net https://accounts.google.com https://us-assets.i.posthog.com https://eu-assets.i.posthog.com",
         "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com https://accounts.google.com",
         "font-src 'self' data: https://fonts.gstatic.com https://cdn.jsdelivr.net",
-        "img-src 'self' data: blob: https://*.tile.openstreetmap.org https://*.googleusercontent.com",
-        "connect-src 'self' https://accounts.google.com",
+        "img-src 'self' data: blob: https://*.tile.openstreetmap.org https://*.googleusercontent.com https://us.i.posthog.com https://eu.i.posthog.com",
+        "connect-src 'self' https://accounts.google.com https://us.i.posthog.com https://eu.i.posthog.com",
         "frame-src https://accounts.google.com",
         "worker-src 'self'", "manifest-src 'self'", "object-src 'none'",
         "base-uri 'self'", "form-action 'self'", "frame-ancestors 'none'",
@@ -90,8 +90,8 @@ def install(app: FastAPI) -> None:
             h["Content-Security-Policy-Report-Only" if mode == "report-only" else "Content-Security-Policy"] = csp_policy()
         if "cache-control" not in h:
             p = request.url.path
-            h["Cache-Control"] = ("no-store" if p.startswith("/api/") else
-                                  "public, max-age=31536000, immutable" if p.startswith("/uploads/") else
+            h["Cache-Control"] = ("no-store" if p.startswith("/api/") and not p.startswith("/api/img/") else
+                                  "public, max-age=31536000, immutable" if p.startswith("/uploads/") or p.startswith("/api/img/") else
                                   "public, max-age=604800" if p.startswith("/icons/") else
                                   "no-cache")        # pages/js/css/sw.js: always revalidate (cheap 304) so deploys take effect at once
         return response

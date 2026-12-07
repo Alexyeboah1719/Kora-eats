@@ -62,7 +62,7 @@ services:
       # Web Push (notifications when the app is closed). Public key is safe to commit;
       # paste the private key in the dashboard. Generate a pair with: python -m scripts.generate_vapid
       - key: VAPID_PUBLIC_KEY
-        value: BMgqGXzdOFmZJ411dF02XUP8uSE3ig-WFAJ9NIiScdad2m88htlSe9xCAxc8SqoFJL5BXhPiCR9KAON1fGwAjCc
+        value: BJnwu9AnODTYlVsxBnux_FR-mMMTZ3Al38s2q-4FbNJdZp6RjfVCcL0JF4TDhejRz_sRr7Yw1doOuwX9Ud_X1DQ
       - key: VAPID_PRIVATE_KEY
         sync: false
       - key: VAPID_SUBJECT

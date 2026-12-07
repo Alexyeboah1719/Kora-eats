@@ -22,3 +22,4 @@ from app.models.debt import CustomerDebt, DebtRepayment  # noqa: E402,F401
 from app.models.finance import (CashRemittance, PaystackSettlement, RefundRequest, RefundReason, RefundRoute,  # noqa: E402,F401
                                 RefundStatus, SettlementStatus, SettlementTransaction)
 from app.models.monitoring import RequestLog  # noqa: E402,F401
+from app.models.files import StoredImage  # noqa: E402,F401

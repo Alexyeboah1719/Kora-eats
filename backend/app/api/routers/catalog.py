@@ -1,8 +1,9 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_optional_user
 from app.db.session import get_db
+from app.models.files import StoredImage
 from app.models.user import User
 from app.schemas.catalog import CategoryOut, HomeOut, MenuItemOut, VendorCard, VendorDetail
 from app.core import cache, ghana
@@ -36,6 +37,17 @@ def home(lat: float | None = Lat, lng: float | None = Lng, db: Session = Depends
         cache.set_(key, out, 30)
         return out
     return svc.home(db, user, _pos(lat, lng))
+
+
+@router.get("/img/{image_id}")
+def serve_image(image_id: str, db: Session = Depends(get_db)):
+    """Public uploaded images (menu photos, logos, covers, review photos) — bytes live in
+    Postgres so they survive redeploys. IDs are unguessable uuids; immutable caching is safe."""
+    img = db.get(StoredImage, image_id)
+    if img is None:
+        raise HTTPException(404, {"code": "not_found", "message": "Image not found."})
+    return Response(content=img.data, media_type=img.content_type,
+                    headers={"Cache-Control": "public, max-age=31536000, immutable"})
 
 
 @router.get("/categories", response_model=list[CategoryOut])

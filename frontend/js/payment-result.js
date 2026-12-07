@@ -13,6 +13,8 @@
   }
   if (!order) { root.innerHTML = App.empty("bi-exclamation-circle", "We couldn't check this payment", "Open your orders to see its status."); return; }
   const done = !["PENDING_PAYMENT", "PAYMENT_FAILED", "CANCELLED"].includes(order.status);
+  if (window.Analytics) Analytics.track(done ? "payment_succeeded" : order.status === "PAYMENT_FAILED" ? "payment_failed" : "payment_pending",
+    { order_id: order.id, code: order.code, status: order.status, total: order.total, fulfillment: order.fulfillment_type });
   const view = done ? { icon: "bi-check-lg", color: "var(--ok)", title: "Payment received!", text: `Order ${order.code} is confirmed with ${order.vendor.name}.` }
     : order.status === "PAYMENT_FAILED" ? { icon: "bi-x-lg", color: "var(--bad)", title: "Payment didn't go through", text: "You haven't been charged. You can try again." }
     : order.status === "CANCELLED" ? { icon: "bi-x-lg", color: "var(--bad)", title: "This order was cancelled", text: "If you were charged, contact support and we'll refund you." }

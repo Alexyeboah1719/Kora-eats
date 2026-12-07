@@ -14,7 +14,7 @@ from app.core.config import get_settings
 from app.core.timeutil import utcnow
 from app.db.session import SessionLocal, engine
 from app.models.orders import Order, OrderStatus as S
-from app.services import abuse_guard, dispatch_service, monitor_service, notification_service, order_service, payment_service, refund_service, review_service, return_service, tracking_service
+from app.services import abuse_guard, ai_service, dispatch_service, monitor_service, notification_service, order_service, payment_service, refund_service, review_service, return_service, tracking_service
 from app.services import payout_service
 from app.services.recommend import events as rec_events
 
@@ -89,7 +89,8 @@ def run_cycle(db: Session) -> dict:
                      ("dispatch", dispatch_service.dispatch_cycle),
                      ("paystack_float", payout_service.float_check),
                      ("request_logs_pruned", monitor_service.prune_request_logs),
-                     ("abuse_scan", abuse_guard.scan)):
+                     ("abuse_scan", abuse_guard.scan),
+                     ("ai_conversations_expired", lambda db: ai_service.expire_stale(db))):
         try:
             out[name] = fn(db)
         except Exception:

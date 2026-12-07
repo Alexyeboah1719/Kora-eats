@@ -86,6 +86,7 @@
     window.dispatchEvent(new CustomEvent("checkout:body", { detail: { body } }));   // the schedule option adds its field here
     const r = await App.api("/orders", { method: "POST", body: { ...body, payment_mode: payMethod === "COD" ? "COD" : "ONLINE" } });
     if (!r.ok) { alertEl.textContent = App.errorMessage(r); alertEl.classList.remove("d-none"); btn.disabled = false; return; }
+    if (window.Analytics) Analytics.track("order_placed", { order_id: r.data.id, code: r.data.code, payment_mode: payMethod, fulfillment: fulfillment, total: cart.total });
     Cart.setBadge(0);
     if (payMethod === "COD") { location.assign(`/order.html?id=${r.data.id}`); return; }   // pay the rider in cash
     if (!(await Pay.start(r.data.id, payMethod))) location.assign(`/order.html?id=${r.data.id}`);   // order exists; pay from its page

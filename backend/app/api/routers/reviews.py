@@ -35,7 +35,7 @@ def review_image(review_id: int, file: UploadFile = File(...), user: User = Depe
     r = db.scalar(select(Review).where(Review.id == review_id, Review.customer_id == user.id))
     if r is None:
         raise api_error(404, "not_found", "Review not found.")
-    r.image_url = save_public_image(file)
+    r.image_url = save_public_image(file, db)
     db.commit()
     return svc.review_out(r)
 

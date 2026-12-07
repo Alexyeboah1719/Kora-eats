@@ -1,7 +1,7 @@
 from typing import Annotated
 from decimal import Decimal
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -25,6 +25,12 @@ class ChatIn(BaseModel):
     lat: float | None = Field(None, ge=-90, le=90)
     lng: float | None = Field(None, ge=-180, le=180)
     conversation_id: int | None = None
+    guest_token: Annotated[str | None, StringConstraints(max_length=64)] = None
+
+
+class ConversationIn(BaseModel):
+    conversation_id: int | None = None
+    guest_token: Annotated[str | None, StringConstraints(max_length=64)] = None
 
 
 class AlternativeIn(BaseModel):
@@ -46,13 +52,47 @@ def _pos(lat, lng):
 
 @router.post("/ai/chat", dependencies=[Depends(rate_limit("ai_chat", 40, 60))])
 def chat(data: ChatIn, db: Session = Depends(get_db), user: User | None = Depends(get_optional_user)):
-    """The food assistant. Works for guests too (no history is stored for them)."""
-    return ai_service.chat(db, user, data.message, _pos(data.lat, data.lng), data.conversation_id)
+    """The food assistant. Signed-in users get stored conversations; guests can pass a
+    guest_token (kept in their browser) to keep their chat across refreshes."""
+    return ai_service.chat(db, user, data.message, _pos(data.lat, data.lng),
+                           data.conversation_id, guest_token=data.guest_token)
+
+
+@router.get("/ai/conversation")
+def active_conversation(guest_token: str | None = Query(None, max_length=64),
+                        db: Session = Depends(get_db), user: User | None = Depends(get_optional_user)):
+    """The caller's open conversation + message history — restores the chat UI after a refresh."""
+    return ai_service.active_conversation(db, user, guest_token)
+
+
+@router.post("/ai/conversation/close", dependencies=[Depends(rate_limit("ai_conv", 30, 60))])
+def close_conversation(data: ConversationIn, db: Session = Depends(get_db),
+                       user: User | None = Depends(get_optional_user)):
+    """Explicitly end the conversation: status CLOSED, messages preserved, no more replies."""
+    return ai_service.close_conversation(db, user, data.guest_token, data.conversation_id)
+
+
+@router.post("/ai/conversation/minimize", dependencies=[Depends(rate_limit("ai_conv", 30, 60))])
+def minimize_conversation(data: ConversationIn, db: Session = Depends(get_db),
+                          user: User | None = Depends(get_optional_user)):
+    """Hide the chat but keep the conversation active — reopening continues where it left off."""
+    if not data.conversation_id:
+        raise HTTPException(422, {"code": "missing", "message": "conversation_id is required."})
+    return ai_service.set_minimised(db, user, data.guest_token, data.conversation_id, True)
+
+
+@router.post("/ai/conversation/resume", dependencies=[Depends(rate_limit("ai_conv", 30, 60))])
+def resume_conversation(data: ConversationIn, db: Session = Depends(get_db),
+                        user: User | None = Depends(get_optional_user)):
+    if not data.conversation_id:
+        raise HTTPException(422, {"code": "missing", "message": "conversation_id is required."})
+    return ai_service.set_minimised(db, user, data.guest_token, data.conversation_id, False)
 
 
 @router.get("/ai/conversations/{conversation_id}")
-def conversation(conversation_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return ai_service.history(db, user, conversation_id)
+def conversation(conversation_id: int, guest_token: str | None = Query(None, max_length=64),
+                 db: Session = Depends(get_db), user: User | None = Depends(get_optional_user)):
+    return ai_service.history(db, user, conversation_id, guest_token=guest_token)
 
 
 @router.get("/ai/preferences")

@@ -2,9 +2,15 @@ Dash.register("admin", { id: "monitoring", label: "Monitoring", icon: "bi-activi
   let chart = null, offset = 0;
   const pill = (s) => `<span class="status-pill ${s >= 500 ? "bad" : s >= 400 ? "warn" : ""}">${s}</span>`;
 
-  async function loadLogs() {
+  async function fetchq(path, params, quiet) {
+    const r = await App.api(path, { params });
+    if (!r.ok) { if (!quiet) UI.toast(App.errorMessage(r), "error"); return null; }
+    return r.data;
+  }
+
+  async function loadLogs(quiet = false) {
     const q = el.querySelector("#q")?.value.trim() || "";
-    const d = await App.call("/admin/request-logs", { params: { limit: 50, offset, q } });
+    const d = await fetchq("/admin/request-logs", { limit: 50, offset, q }, quiet);
     if (!d) return;
     el.querySelector("#log-rows").innerHTML = d.rows.length ? Dash.table(["When", "User", "Role", "Request", "Status", "ms", "IP"], d.rows.map((r) =>
       `<tr><td class="small text-nowrap">${App.fmtDate(r.at)}</td><td>${App.esc(r.user || "—")}</td><td class="small">${App.esc(r.role || "")}</td>
@@ -13,8 +19,8 @@ Dash.register("admin", { id: "monitoring", label: "Monitoring", icon: "bi-activi
     el.querySelector("#log-total").textContent = `${d.total.toLocaleString()} requests`;
   }
 
-  async function load() {
-    const d = await App.call("/admin/performance", { params: { hours: 24 } }); if (!d) return;
+  async function load(quiet = false) {
+    const d = await fetchq("/admin/performance", { hours: 24 }, quiet); if (!d) return;
     const t = d.totals, s = d.system || {};
     const card = (label, val, sub = "") => `<div class="col-6 col-md-4 col-xl-2"><div class="panel text-center py-3 mb-0"><div class="fs-4 fw-bold">${val}</div><div class="meta">${label}</div>${sub ? `<div class="meta">${sub}</div>` : ""}</div></div>`;
     el.querySelector("#stats").innerHTML =
@@ -51,7 +57,7 @@ Dash.register("admin", { id: "monitoring", label: "Monitoring", icon: "bi-activi
   }
 
   el.innerHTML = `<div class="d-flex justify-content-between align-items-center mb-3">
-      <p class="meta mb-0">Live request tracking and app performance. Every API call is recorded with the user, endpoint, status and duration.</p>
+      <p class="meta mb-0">Live request tracking and app performance — refreshes itself every few seconds. Every API call is recorded with the user, endpoint, status and duration. <span id="live-dot" class="text-success">●</span> <span id="last-updated" class="meta"></span></p>
       <button class="btn btn-sm btn-outline-dark" id="refresh" type="button"><i class="bi bi-arrow-clockwise"></i> Refresh</button></div>
     <div class="row g-3 mb-3" id="stats"></div>
     <div class="row g-3 mb-3">
@@ -68,9 +74,20 @@ Dash.register("admin", { id: "monitoring", label: "Monitoring", icon: "bi-activi
       <span class="meta" id="log-total"></span></div>
     <div id="log-rows"></div>`;
 
-  let timer = null;
-  const reload = () => { offset = 0; load(); loadLogs(); };
+  let timer = null, loading = false;
+  const stamp = () => { const el2 = el.querySelector("#last-updated"); if (el2) el2.textContent = "updated " + new Date().toLocaleTimeString(); };
+  const tick = async () => {
+    if (loading || document.hidden) return;          // never poll a hidden tab; no overlapping requests
+    loading = true;
+    try { await load(true); await loadLogs(true); stamp(); }
+    finally { loading = false; }
+  };
+  const reload = () => { offset = 0; load(); loadLogs(); stamp(); };
   el.querySelector("#refresh").addEventListener("click", reload);
   el.querySelector("#q").addEventListener("input", (e) => { clearTimeout(timer); timer = setTimeout(() => { offset = 0; loadLogs(); }, 300); });
   reload();
+  const poll = setInterval(tick, 5000);              // live monitor: re-fetch stats, charts and logs by itself
+  const onVisible = () => { if (!document.hidden) tick(); };
+  document.addEventListener("visibilitychange", onVisible);
+  this.teardown = () => { clearInterval(poll); document.removeEventListener("visibilitychange", onVisible); };
 } });

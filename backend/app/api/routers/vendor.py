@@ -113,7 +113,7 @@ def delete_document(doc_id: int, v: Vendor = Depends(owned_vendor), db: Session 
 
 @router.post("/me/logo", response_model=VendorProfileOut)
 def upload_logo(file: UploadFile = File(...), v: Vendor = Depends(owned_vendor), db: Session = Depends(get_db)):
-    v.logo_url = save_public_image(file)
+    v.logo_url = save_public_image(file, db)
     db.commit()
     cache.invalidate("cat:")
     return _out(v)
@@ -121,7 +121,7 @@ def upload_logo(file: UploadFile = File(...), v: Vendor = Depends(owned_vendor),
 
 @router.post("/me/cover", response_model=VendorProfileOut)
 def upload_cover(file: UploadFile = File(...), v: Vendor = Depends(owned_vendor), db: Session = Depends(get_db)):
-    v.cover_url = save_public_image(file)
+    v.cover_url = save_public_image(file, db)
     db.commit()
     cache.invalidate("cat:")
     return _out(v)
@@ -214,7 +214,7 @@ def set_availability(item_id: int, is_available: bool, v: Vendor = Depends(requi
 @router.post("/menu/{item_id}/image", response_model=MenuItemVendorOut)
 def item_image(item_id: int, file: UploadFile = File(...), v: Vendor = Depends(require_vendor), db: Session = Depends(get_db)):
     it = _own_item(db, v, item_id)
-    it.image_url = save_public_image(file)
+    it.image_url = save_public_image(file, db)
     db.commit()
     cache.invalidate("cat:")
     return it

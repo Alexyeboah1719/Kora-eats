@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -10,11 +10,34 @@ from app.db.base import Base
 
 
 class AiConversation(Base):
+    """A chat session with the food assistant. At most one OPEN conversation (ACTIVE or
+    MINIMISED) per user/guest; CLOSED and EXPIRED stay for history but reject messages."""
     __tablename__ = "ai_conversations"
+    # At most one OPEN conversation per owner — double-clicks/retries can't fork the chat.
+    __table_args__ = (
+        Index("uq_ai_conv_user_open", "user_id", unique=True,
+              postgresql_where=text("status IN ('ACTIVE','MINIMISED') AND user_id IS NOT NULL")),
+        Index("uq_ai_conv_guest_open", "guest_token", unique=True,
+              postgresql_where=text("status IN ('ACTIVE','MINIMISED') AND user_id IS NULL")),
+    )
+
+    ACTIVE = "ACTIVE"
+    MINIMISED = "MINIMISED"
+    CLOSED = "CLOSED"
+    EXPIRED = "EXPIRED"
+    OPEN_STATUSES = (ACTIVE, MINIMISED)
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=True)
+    # Guests get a stable token (stored in the browser) so their chat survives refreshes.
+    guest_token: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
     title: Mapped[str] = mapped_column(String(80), default="")
+    status: Mapped[str] = mapped_column(String(12), default=ACTIVE, server_default=ACTIVE)
+    # Last parsed constraints + items shown — lets follow-ups ("something spicy?", "that one")
+    # keep the budget/preferences of the ongoing conversation.
+    context: Mapped[dict | None] = mapped_column(JSON)
+    last_activity_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 

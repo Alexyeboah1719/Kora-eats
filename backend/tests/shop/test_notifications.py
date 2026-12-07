@@ -86,7 +86,11 @@ def test_push_subscription_api(client, shopper, db, monkeypatch):
     assert shopper.post("/api/notifications/push/subscribe", json={**SUB, "endpoint": "http://insecure"}).status_code == 422
     assert client.post("/api/notifications/push/subscribe", json=SUB).status_code == 401
     shopper.post("/api/notifications/push/unsubscribe", params={"endpoint": SUB["endpoint"]})
-    assert db.scalars(select(PushSubscription)).all() == []
+    sub = db.scalar(select(PushSubscription))
+    assert sub is not None and sub.is_active is False                        # deactivated, not deleted
+    shopper.post("/api/notifications/push/subscribe", json=SUB)              # resubscribing reactivates
+    db.expire_all()
+    assert db.scalar(select(PushSubscription)).is_active is True
 
 
 def test_push_is_logged_without_vapid_and_sent_with_it(shopper, db, monkeypatch, caplog):
@@ -167,7 +171,9 @@ def test_vendor_sees_reviews_and_review_photo(world, shopper, place_order, db, v
     o = delivered(db, place_order)
     rid = shopper.post("/api/reviews", json={"order_id": o["id"], "food_rating": 4, "vendor_rating": 4}).json()["id"]
     from tests.images import PNG as png
-    assert shopper.post(f"/api/reviews/{rid}/image", files={"file": ("a.png", png, "image/png")}).json()["image_url"].startswith("/uploads/")
+    img_url = shopper.post(f"/api/reviews/{rid}/image", files={"file": ("a.png", png, "image/png")}).json()["image_url"]
+    assert img_url.startswith("/api/img/")
+    assert shopper.get(img_url).status_code == 200                                # bytes served from Postgres, not disk
     assert shopper.post(f"/api/reviews/{rid}/image", files={"file": ("a.png", b"junk", "image/png")}).status_code == 415
     mine = login(vendor_user).get("/api/vendor/reviews").json()
     assert mine["count"] == 1 and mine["distribution"]["4"] == 1 and mine["reviews"][0]["image_url"]
@@ -202,3 +208,45 @@ def test_approval_creates_in_app_notification(make_user, login, db):
     db.get(DeliveryRider, rid).id_document = "x.png"; db.commit()
     admin.post(f"/api/admin/riders/{rid}/approve")
     assert titles(db, u) == ["You're approved!"]
+
+
+# ---------------------------------------------------------------- preferences, devices, deletion
+def test_notification_preferences_gate_categories(shopper, place_order, db):
+    o = place_order()
+    assert titles(db, shopper.user) == ["Order placed"]
+    # mute order updates -> order_accepted is suppressed, but payment_success (payments) still arrives
+    r = shopper.put("/api/notifications/preferences", json={"orders": False})
+    assert r.status_code == 200 and r.json()["preferences"]["orders"] is False
+    assert shopper.get("/api/notifications/preferences").json()["security_always_on"] is True
+    advance_to(db, o["id"], S.CONFIRMED)
+    got = titles(db, shopper.user)
+    assert "Payment successful" in got and "Order accepted" not in got       # categories gated independently
+    # mute payments too -> the money notification is suppressed as well
+    shopper.put("/api/notifications/preferences", json={"orders": True, "payments": False})
+    o2 = place_order()
+    advance_to(db, o2["id"], S.PAID)
+    assert titles(db, shopper.user).count("Payment successful") == 1          # only o1's got through
+    # security alerts can never be muted
+    assert ns._wants(db, shopper.user.id, "security_alert") is True
+
+
+def test_delete_and_clear_notifications(shopper, place_order):
+    place_order()
+    n = shopper.get("/api/notifications").json()[0]
+    assert shopper.delete(f"/api/notifications/{n['id']}").status_code == 200
+    assert shopper.get("/api/notifications").json() == []
+    place_order(); place_order()
+    assert len(shopper.get("/api/notifications").json()) == 2
+    assert shopper.delete("/api/notifications").status_code == 200
+    assert shopper.get("/api/notifications").json() == []
+    assert shopper.get("/api/notifications/unread-count").json()["count"] == 0
+
+
+def test_push_devices_list_and_remove(shopper, db):
+    shopper.post("/api/notifications/push/subscribe", json=SUB)
+    sub2 = {"endpoint": "https://push.example.com/def456", "keys": {"p256dh": "k" * 40, "auth": "a" * 20}}
+    shopper.post("/api/notifications/push/subscribe", json=sub2)
+    devices = shopper.get("/api/notifications/push/devices").json()
+    assert len(devices) == 2 and all("device_info" in d for d in devices)
+    assert shopper.delete(f"/api/notifications/push/devices/{devices[0]['id']}").status_code == 200
+    assert len(shopper.get("/api/notifications/push/devices").json()) == 1

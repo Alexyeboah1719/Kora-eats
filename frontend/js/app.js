@@ -169,6 +169,7 @@ const App = (() => {
   async function loadUser() {
     const r = await api("/auth/me");
     state.user = r.ok ? r.data : null;
+    if (state.user && window.Analytics) Analytics.identify(state.user);   // ties this device's events to the account
     return state.user;
   }
   /**

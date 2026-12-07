@@ -2,12 +2,15 @@
 It never invents vendors, meals, prices, availability or delivery times: it states prep time (a stored
 value) and distance (computed) and nothing it can't back up."""
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
+from decimal import Decimal
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.money import cedis
+from app.core.timeutil import utcnow
 from app.models.ai import AiConversation, AiMessage, CustomerPreference
 from app.models.catalog import Category, MenuItem
 from app.models.orders import Order, OrderStatus
@@ -230,7 +233,113 @@ def _line(i) -> str:
     return f"{i.name}: " + ", ".join(bits)
 
 
-def answer(db: Session, user: User | None, text: str, pos) -> dict:
+# ---------------------------------------------------------------- conversation context
+# Words that carry no food meaning — used to spot a genuinely new topic ("now pizza")
+# versus a follow-up modifier ("what about something spicy?").
+_CTX_STOP = STOP | nl_query.FLAGS | {"what", "about", "how", "which", "when", "where", "who", "why", "there",
+                            "thing", "things", "option", "options", "one", "ones", "it", "its", "is", "are",
+                            "do", "does", "did", "can", "could", "would", "should", "ill", "i'll", "let", "us",
+                            "get", "got", "want", "wanna", "instead", "also", "too", "well", "just", "really",
+                            "much", "many", "some", "any", "bit", "little", "lot", "very", "still", "even",
+                            "back", "again", "still", "right", "okay", "ok", "yes", "yeah", "no", "nope",
+                            "sure", "please", "thanks", "thank", "tell", "say", "said", "see", "look", "show",
+                            "find", "give", "take", "make", "made", "know", "think", "feel", "seem", "mean",
+                            "cheaper", "expensive", "lowest", "highest", "bigger", "smaller", "nearer", "closer",
+                            "farther", "further", "earlier", "recommend", "recommended", "suggest", "suggested"}
+
+_CTX_FIELDS = ("max_price", "terms", "spicy", "filling", "vegetarian", "max_km", "near_me",
+               "min_rating", "max_prep", "sort")
+
+
+def _parsed_dict(p: nl_query.Parsed | None) -> dict | None:
+    if p is None:
+        return None
+    return {f: getattr(p, f) for f in _CTX_FIELDS}
+
+
+def _parsed_from_ctx(d: dict | None) -> nl_query.Parsed | None:
+    if not d:
+        return None
+    return nl_query.Parsed(text="", **{k: v for k, v in d.items() if k in _CTX_FIELDS})
+
+
+def _merge_parsed(prior: nl_query.Parsed, p: nl_query.Parsed) -> nl_query.Parsed:
+    """The new message wins wherever it set something; everything else is inherited
+    from the conversation so far (budget, distance, dietary prefs, sort)."""
+    m = nl_query.Parsed(text=p.text)
+    m.max_price = p.max_price if p.max_price is not None else prior.max_price
+    m.terms = list(p.terms) or list(prior.terms)
+    m.spicy = p.spicy if p.spicy is not None else prior.spicy
+    m.filling = p.filling or prior.filling
+    m.vegetarian = p.vegetarian or prior.vegetarian
+    m.max_km = p.max_km if p.max_km is not None else prior.max_km
+    m.near_me = p.near_me or prior.near_me
+    m.min_rating = p.min_rating if p.min_rating is not None else prior.min_rating
+    m.max_prep = p.max_prep if p.max_prep is not None else prior.max_prep
+    m.sort = p.sort if p.sort != "popular" else prior.sort
+    return m
+
+
+def _unknown_food_words(text_lower: str, vocab: set[str]) -> list[str]:
+    out = []
+    for w in re.findall(r"[a-z]+", text_lower):
+        if len(w) >= 3 and w not in _CTX_STOP and nl_query.stem(w) not in vocab and w not in out:
+            out.append(w)
+    return out
+
+
+def _referential_reply(text_lower: str, prior_items: list[dict]) -> dict | None:
+    """Answers that point back at meals already suggested: 'that one', 'the first one',
+    'which is cheaper?', 'can I get it delivered?'."""
+    if not prior_items:
+        return None
+
+    def bits(i):
+        extra = ""
+        if i.get("distance_km") is not None:
+            extra += f", about {i['distance_km']:.1f} km away"
+        if i.get("prep_minutes") is not None:
+            extra += f", {i['prep_minutes']} min prep"
+        return extra
+
+    if re.search(r"\b(deliver\w*|delivery|bring|drop\s*off|come\s+(?:to|over))\b", text_lower):
+        i = prior_items[0]
+        return {"reply": (f"Yes — {i['name']} from {i['vendor_name']}{bits(i)} can be delivered. "
+                          "The delivery fee and exact arrival time are shown at checkout, so you see the full total before paying."),
+                "items": [], "filters": [], "parsed": None}
+
+    if re.search(r"\b(cheaper|cheapest|less expensive|lower price|best price|price)\b", text_lower):
+        priced = sorted((i for i in prior_items if i.get("price") is not None), key=lambda x: x["price"])
+        if len(priced) == 1:
+            i = priced[0]
+            return {"reply": f"The only option I showed you was {i['name']} at {cedis(i['price'])}. Want me to find cheaper alternatives?",
+                    "items": [], "filters": [], "parsed": None}
+        if priced:
+            lines = "; ".join(f"{i['name']} is {cedis(i['price'])}" for i in priced[:4])
+            return {"reply": f"Comparing what I showed you: {lines}. {priced[0]['name']} is the cheapest.",
+                    "items": [], "filters": [], "parsed": None}
+
+    m = re.search(r"\b(that one|this one|the first one|first one|the second one|second one|"
+                  r"the third one|third one|the other one|the last one)\b", text_lower)
+    if m:
+        phrase = m.group(1)
+        if "last" in phrase:
+            i = prior_items[-1]
+        elif "second" in phrase:
+            i = prior_items[1] if len(prior_items) > 1 else prior_items[0]
+        elif "third" in phrase:
+            i = prior_items[2] if len(prior_items) > 2 else prior_items[-1]
+        elif "other" in phrase:
+            i = prior_items[1] if len(prior_items) > 1 else prior_items[0]
+        else:
+            i = prior_items[0]
+        return {"reply": (f"{i['name']} from {i['vendor_name']} — {cedis(i['price'])}{bits(i)}. "
+                          "Want me to add it to your cart, or find something similar?"),
+                "items": [i], "filters": [], "parsed": None}
+    return None
+
+
+def answer(db: Session, user: User | None, text: str, pos, prior: dict | None = None) -> dict:
     # Check for greetings first
     greeting_response = detect_greeting(text)
     if greeting_response:
@@ -240,16 +349,26 @@ def answer(db: Session, user: User | None, text: str, pos) -> dict:
             if "preferences" in profile:
                 greeting_response += f" {suggest_based_on_profile(db, user, pos)}"
         return {"reply": greeting_response, "items": [], "filters": [], "parsed": None}
-    
+
     # Check for conversational follow-ups
     text_lower = text.lower().strip()
     if text_lower in ("yes", "yeah", "yep", "sure", "ok", "okay", "please", "thanks", "thank you"):
         return {"reply": "Great! What would you like to order? You can tell me about your budget, what you're craving, or any dietary preferences. I can also help with meal customizations!", "items": [], "filters": [], "parsed": None}
-    
+
     if text_lower in ("no", "no thanks", "nope"):
         return {"reply": "No problem! Let me know if you'd like to try a different search or if you have any other questions.", "items": [], "filters": [], "parsed": None}
-    
-    if re.search(r"\b(show me|more|tell me|what else|anything else)\b", text_lower):
+
+    # References to what the assistant already showed ("that one", "the first one", "which is cheaper?")
+    prior_items = (prior or {}).get("items") or []
+    if prior_items:
+        ref = _referential_reply(text_lower, prior_items)
+        if ref is not None:
+            return ref
+
+    # "Show me more"-style follow-ups fall through to a fresh search (excluding what was already shown)
+    # instead of the generic profile/help reply below.
+    more_followup = bool(prior_items) and bool(re.search(r"\b(more|another|else|different|other)\b", text_lower))
+    if re.search(r"\b(show me|more|tell me|what else|anything else)\b", text_lower) and not more_followup:
         if user:
             return {"reply": suggest_based_on_profile(db, user, pos), "items": [], "filters": [], "parsed": None}
         return {"reply": "I'd be happy to help! Try telling me what you're in the mood for, your budget, or any specific dietary needs. For example: \"I want chicken under GH₵50\" or \"spicy vegetarian options\". You can also ask me to customize your meal!", "items": [], "filters": [], "parsed": None}
@@ -284,21 +403,35 @@ def answer(db: Session, user: User | None, text: str, pos) -> dict:
     processed_text, math_result = evaluate_math(processed_text)
     
     # Parse the processed text
-    p = nl_query.parse(processed_text, _vocab(db))
-    
+    vocab = _vocab(db)
+    p = nl_query.parse(processed_text, vocab)
+
     # If currency was converted, mention it
     conversion_note = ""
     if converted_amount and p.max_price is None:
         # If we found a currency but it wasn't parsed as budget, try to extract it
         p.max_price = converted_amount
         conversion_note = f" (I converted that to GHS for you)"
-    
+
     # If the parser didn't understand anything, try original text
     if not p.understood:
-        p = nl_query.parse(text, _vocab(db))
-    
+        p = nl_query.parse(text, vocab)
+
+    # Carry the conversation's context into this turn: follow-ups like "what about something
+    # spicy?" or "which is cheaper?" keep the budget/preferences already established.
+    prior_parsed = _parsed_from_ctx((prior or {}).get("parsed"))
+    if prior_parsed is not None:
+        merged = _merge_parsed(prior_parsed, p)
+        if not p.terms and not p.understood:
+            # A brand-new topic the menu doesn't know ("now pizza") should search honestly
+            # rather than silently re-showing the previous results.
+            unknown = _unknown_food_words(text_lower, vocab)
+            if unknown:
+                merged.terms = unknown[:5]
+        p = merged
+
     # Always try to search even if parsing is weak - extract food terms
-    if not p.understood or not p.terms:
+    if (not p.understood or not p.terms) and prior_parsed is None:
         # Extract any food words from the text as search terms
         food_words = [w for w in text_lower.split() if len(w) >= 3 and w not in STOP]
         if food_words:
@@ -311,6 +444,13 @@ def answer(db: Session, user: User | None, text: str, pos) -> dict:
         notes.append("Set your delivery location (top of the home page) so I can find vendors near you.")
     
     items = run_query(db, user, p, pos)
+    excluded_shown = False
+    if more_followup:
+        # "Show me more / another option" -> don't repeat what was already suggested.
+        seen = {i.get("id") for i in prior_items}
+        kept = [i for i in items if i.id not in seen]
+        excluded_shown = len(kept) < len(items)
+        items = kept
     filters = p.explain()
     
     # Add time context if user didn't specify a particular food
@@ -342,6 +482,8 @@ def answer(db: Session, user: User | None, text: str, pos) -> dict:
         if farther:
             reply += f" The nearest match is {_line(min(farther, key=lambda i: i.distance_km or 9999))}."
             reply += " Would you like to expand your search radius?"
+    elif excluded_shown:
+        reply += " That's everything matching your current preferences — try a bigger budget, a wider area, or different food."
     else:
         # General suggestions when nothing matches
         reply += " Try being more specific, or ask me what's available. For example: \"show me spicy food under GH₵50\" or \"what vegetarian options do you have?\""
@@ -349,25 +491,167 @@ def answer(db: Session, user: User | None, text: str, pos) -> dict:
 
 
 # --------------------------------------------------------------------------- conversations + preferences
-def chat(db: Session, user: User | None, text: str, pos, conversation_id: int | None) -> dict:
-    result = answer(db, user, text, pos)
-    conv = None
+def _scope_clause(user: User | None, guest_token: str | None):
+    """Ownership filter: signed-in users own their conversations; guests own the ones
+    carrying their token. Returns None when there is no identity to scope by."""
     if user is not None:
-        if conversation_id:
-            conv = db.scalar(select(AiConversation).where(AiConversation.id == conversation_id, AiConversation.user_id == user.id))
-            if conv is None:
-                raise HTTPException(404, {"code": "not_found", "message": "Conversation not found."})
+        return AiConversation.user_id == user.id
+    if guest_token:
+        return and_(AiConversation.guest_token == guest_token, AiConversation.user_id.is_(None))
+    return None
+
+
+def _open_clause(user: User | None, guest_token: str | None):
+    clause = _scope_clause(user, guest_token)
+    if clause is None:
+        return None
+    return and_(clause, AiConversation.status.in_(AiConversation.OPEN_STATUSES))
+
+
+def _owned(db: Session, user: User | None, guest_token: str | None, conversation_id: int) -> AiConversation:
+    clause = _scope_clause(user, guest_token)
+    if clause is None:
+        raise HTTPException(401, {"code": "unauthorized",
+                                  "message": "Sign in or start a chat session to manage conversations."})
+    conv = db.scalar(select(AiConversation).where(AiConversation.id == conversation_id, clause))
+    if conv is None:
+        raise HTTPException(404, {"code": "not_found", "message": "Conversation not found."})
+    return conv
+
+
+def _require_open(conv: AiConversation) -> None:
+    if conv.status in (AiConversation.CLOSED, AiConversation.EXPIRED):
+        raise HTTPException(409, {"code": "conversation_closed",
+                                  "message": "This conversation has ended. Start a new one to keep chatting."})
+
+
+def _active(db: Session, user: User | None, guest_token: str | None) -> AiConversation | None:
+    clause = _open_clause(user, guest_token)
+    if clause is None:
+        return None
+    return db.scalar(select(AiConversation).where(clause).order_by(AiConversation.id.desc()).limit(1))
+
+
+def _messages(db: Session, conv: AiConversation) -> list[dict]:
+    rows = db.scalars(select(AiMessage).where(AiMessage.conversation_id == conv.id)
+                      .order_by(AiMessage.id)).all()
+    return [{"role": m.role, "content": m.content, "item_ids": m.item_ids or [],
+             "filters": m.filters or []} for m in rows]
+
+
+def active_conversation(db: Session, user: User | None, guest_token: str | None) -> dict:
+    """The customer's open conversation + history, for restoring the chat after a refresh."""
+    conv = _active(db, user, guest_token)
+    if conv is None:
+        return {"conversation_id": None, "status": None, "messages": []}
+    return {"conversation_id": conv.id, "status": conv.status, "messages": _messages(db, conv)}
+
+
+def close_conversation(db: Session, user: User | None, guest_token: str | None,
+                       conversation_id: int | None = None) -> dict:
+    if conversation_id:
+        conv = _owned(db, user, guest_token, conversation_id)
+    else:
+        conv = _active(db, user, guest_token)
+        if conv is None:
+            raise HTTPException(404, {"code": "not_found", "message": "No open conversation."})
+    conv.status = AiConversation.CLOSED
+    conv.closed_at = utcnow()
+    db.commit()
+    return {"conversation_id": conv.id, "status": conv.status}
+
+
+def set_minimised(db: Session, user: User | None, guest_token: str | None,
+                  conversation_id: int, minimised: bool) -> dict:
+    conv = _owned(db, user, guest_token, conversation_id)
+    _require_open(conv)
+    conv.status = AiConversation.MINIMISED if minimised else AiConversation.ACTIVE
+    db.commit()
+    return {"conversation_id": conv.id, "status": conv.status}
+
+
+def expire_stale(db: Session, days: int = 30) -> int:
+    """Session-expiration policy: conversations idle for `days` are EXPIRED, not deleted —
+    history is preserved but they can no longer accept messages."""
+    cutoff = utcnow() - timedelta(days=days)
+    res = db.execute(update(AiConversation)
+                     .where(AiConversation.status.in_(AiConversation.OPEN_STATUSES),
+                            or_(AiConversation.last_activity_at < cutoff,
+                                and_(AiConversation.last_activity_at.is_(None),
+                                     AiConversation.created_at < cutoff)))
+                     .values(status=AiConversation.EXPIRED))
+    db.commit()
+    return res.rowcount or 0
+
+
+def _jsonable(o):
+    """model_dump() leaves Decimal/datetime values that the JSON context column can't store."""
+    if isinstance(o, Decimal):
+        return float(o)
+    if isinstance(o, datetime):
+        return o.isoformat()
+    if isinstance(o, dict):
+        return {k: _jsonable(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_jsonable(v) for v in o]
+    return o
+
+
+def _dump_items(items: list) -> list:
+    return [_jsonable(i.model_dump() if hasattr(i, "model_dump") else i) for i in items]
+
+
+def _item_id(i) -> int | None:
+    return i.get("id") if isinstance(i, dict) else getattr(i, "id", None)
+
+
+def chat(db: Session, user: User | None, text: str, pos, conversation_id: int | None,
+         guest_token: str | None = None) -> dict:
+    # Resolve (or create) the conversation BEFORE answering so follow-ups see its context.
+    conv = None
+    if conversation_id:
+        conv = _owned(db, user, guest_token, conversation_id)
+        _require_open(conv)
+        if conv.status == AiConversation.MINIMISED:
+            conv.status = AiConversation.ACTIVE          # sending a message resumes it
+    elif user is not None or guest_token:
+        # Reuse the open conversation instead of always creating one — double-clicks and
+        # retried requests must not spawn parallel conversations.
+        conv = _active(db, user, guest_token)
+        if conv is not None:
+            if conv.status == AiConversation.MINIMISED:
+                conv.status = AiConversation.ACTIVE
         else:
-            conv = AiConversation(user_id=user.id, title=text[:80])
+            conv = AiConversation(user_id=user.id if user else None,
+                                  guest_token=None if user else guest_token,
+                                  title=text[:80], status=AiConversation.ACTIVE,
+                                  last_activity_at=utcnow())
             db.add(conv)
-            db.flush()
+            try:
+                db.flush()
+            except IntegrityError:                        # lost a create race — reuse the winner
+                db.rollback()
+                conv = _active(db, user, guest_token)
+                if conv is None:
+                    raise
+
+    prior = (conv.context or {}) if conv else None
+    result = answer(db, user, text, pos, prior=prior)
+
+    if conv is not None:
         db.add(AiMessage(conversation_id=conv.id, role="user", content=text))
         db.add(AiMessage(conversation_id=conv.id, role="assistant", content=result["reply"],
-                         item_ids=[i.id for i in result["items"]], filters=result["filters"]))
-        learn(db, user, result["parsed"])
+                         item_ids=[i for i in (_item_id(x) for x in result["items"]) if i],
+                         filters=result["filters"]))
+        if result["parsed"] is not None:
+            conv.context = {"parsed": _parsed_dict(result["parsed"]),
+                            "items": _dump_items(result["items"]) or (conv.context or {}).get("items") or []}
+        conv.last_activity_at = utcnow()
+        if user is not None:
+            learn(db, user, result["parsed"])
         db.commit()
     return {"conversation_id": conv.id if conv else None, "reply": result["reply"],
-            "items": [i.model_dump() for i in result["items"]], "filters": result["filters"]}
+            "items": _dump_items(result["items"]), "filters": result["filters"]}
 
 
 def learn(db: Session, user: User, p: nl_query.Parsed | None) -> None:
@@ -383,12 +667,10 @@ def learn(db: Session, user: User, p: nl_query.Parsed | None) -> None:
         pref.budget_samples = n + 1
 
 
-def history(db: Session, user: User, conversation_id: int) -> list[dict]:
-    conv = db.scalar(select(AiConversation).where(AiConversation.id == conversation_id, AiConversation.user_id == user.id))
-    if conv is None:
-        raise HTTPException(404, {"code": "not_found", "message": "Conversation not found."})
-    rows = db.scalars(select(AiMessage).where(AiMessage.conversation_id == conv.id).order_by(AiMessage.id)).all()
-    return [{"role": m.role, "content": m.content, "item_ids": m.item_ids or [], "filters": m.filters or []} for m in rows]
+def history(db: Session, user: User | None, conversation_id: int,
+            guest_token: str | None = None) -> list[dict]:
+    conv = _owned(db, user, guest_token, conversation_id)
+    return _messages(db, conv)
 
 
 @order_events.subscribe

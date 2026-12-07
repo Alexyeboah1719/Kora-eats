@@ -1,6 +1,5 @@
 import io
 import json
-from pathlib import Path
 
 import pytest
 import segno
@@ -140,8 +139,11 @@ def vendor_c(world, vendor_user, login):
     return login(vendor_user)
 
 
-def stored(url: str) -> Path:
-    return Path(get_settings().upload_dir) / "public" / url.rsplit("/", 1)[1]
+def stored(c, url: str) -> bytes:
+    """Uploaded images now live in Postgres — fetch them back through the API."""
+    r = c.get(url)
+    assert r.status_code == 200
+    return r.content
 
 
 def up(c, data, name="p.jpg", path="/api/vendor/me/logo"):
@@ -153,7 +155,7 @@ def test_hidden_location_and_camera_data_are_stripped_and_rotation_applied(vendo
     assert b"SecretPhoneBrand" in original and Image.open(io.BytesIO(original)).getexif()                   # the upload really carries metadata
     r = up(vendor_c, original)
     assert r.status_code == 200
-    raw = stored(r.json()["logo_url"]).read_bytes()
+    raw = stored(vendor_c, r.json()["logo_url"])
     assert b"SecretPhoneBrand" not in raw and b"Exif" not in raw
     im = Image.open(io.BytesIO(raw))
     assert not im.getexif() and im.size == (30, 40)                                                        # no EXIF/GPS left; portrait orientation baked in
@@ -161,13 +163,12 @@ def test_hidden_location_and_camera_data_are_stripped_and_rotation_applied(vendo
 
 def test_big_photos_are_shrunk_and_formats_preserved(vendor_c):
     big = io.BytesIO(); Image.new("RGB", (4000, 3000), (10, 120, 60)).save(big, "PNG")
-    out = stored(up(vendor_c, big.getvalue(), "big.png").json()["logo_url"])
-    im = Image.open(out)
-    assert out.suffix == ".png" and max(im.size) == 2000 and im.size == (2000, 1500)
+    im = Image.open(io.BytesIO(stored(vendor_c, up(vendor_c, big.getvalue(), "big.png").json()["logo_url"])))
+    assert im.format == "PNG" and max(im.size) == 2000 and im.size == (2000, 1500)
     rgba = io.BytesIO(); Image.new("RGBA", (10, 10), (1, 2, 3, 0)).save(rgba, "PNG")
-    assert Image.open(stored(up(vendor_c, rgba.getvalue(), "a.png").json()["logo_url"])).mode == "RGBA"       # transparency kept
+    assert Image.open(io.BytesIO(stored(vendor_c, up(vendor_c, rgba.getvalue(), "a.png").json()["logo_url"]))).mode == "RGBA"  # transparency kept
     web = io.BytesIO(); Image.new("RGB", (20, 20), (5, 5, 5)).save(web, "WEBP")
-    assert stored(up(vendor_c, web.getvalue(), "w.webp").json()["logo_url"]).suffix == ".webp"
+    assert Image.open(io.BytesIO(stored(vendor_c, up(vendor_c, web.getvalue(), "w.webp").json()["logo_url"]))).format == "WEBP"
 
 
 @pytest.mark.parametrize("name,data", [("fake.png", b"\x89PNG\r\n\x1a\n" + b"garbage" * 20), ("note.jpg", b"just some text"), ("empty.png", b""),

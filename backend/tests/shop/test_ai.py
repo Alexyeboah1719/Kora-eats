@@ -125,6 +125,93 @@ def test_natural_search_endpoint(client, world):
     assert client.get("/api/search/natural", params={"q": ""}).status_code == 422
 
 
+# ---------------------------------------------------------------- conversation lifecycle
+def test_guest_conversations_persist_and_restore(client, world):
+    tok = "guest-token-123"
+    r1 = chat(client, "spicy food", guest_token=tok)
+    assert r1["conversation_id"] is not None                          # guests with a token ARE stored now
+    active = client.get("/api/ai/conversation", params={"guest_token": tok}).json()
+    assert active["conversation_id"] == r1["conversation_id"] and active["status"] == "ACTIVE"
+    assert [m["role"] for m in active["messages"]] == ["user", "assistant"]
+    # a different guest token sees nothing
+    assert client.get("/api/ai/conversation", params={"guest_token": "other"}).json()["conversation_id"] is None
+
+
+def test_close_conversation_blocks_messages_and_starts_fresh(client, world, make_user, login):
+    me = login(make_user())
+    r1 = chat(me, "spicy food")
+    cid = r1["conversation_id"]
+    # minimise keeps it alive; a message flips it back to ACTIVE
+    assert me.post("/api/ai/conversation/minimize", json={"conversation_id": cid}).json()["status"] == "MINIMISED"
+    assert me.get("/api/ai/conversation").json()["conversation_id"] == cid      # still the open conversation
+    chat(me, "something filling", conversation_id=cid)
+    assert me.get("/api/ai/conversation").json()["status"] == "ACTIVE"
+    # close it: history kept, messages rejected, next chat gets a NEW id
+    assert me.post("/api/ai/conversation/close", json={"conversation_id": cid}).json()["status"] == "CLOSED"
+    r = me.post("/api/ai/chat", json={"message": "hello?", "conversation_id": cid})
+    assert r.status_code == 409
+    hist = me.get(f"/api/ai/conversations/{cid}").json()                        # history still readable
+    assert len(hist) >= 4
+    r2 = chat(me, "plain rice")
+    assert r2["conversation_id"] != cid
+    # other users can't touch it
+    other = login(make_user("other2@example.com"))
+    assert other.post("/api/ai/conversation/close", json={"conversation_id": cid}).status_code == 404
+
+
+def test_repeated_chats_without_id_reuse_one_conversation(client, world, make_user, login):
+    me = login(make_user())
+    a = chat(me, "spicy food")["conversation_id"]
+    b = chat(me, "plain rice")["conversation_id"]                            # no id sent — must not fork
+    assert a == b
+
+
+def test_followups_keep_budget_and_preferences(client, world, make_user, login):
+    me = login(make_user())
+    r1 = chat(me, "I have GHS 45 and want something filling")
+    assert r1["conversation_id"]
+    # "which is cheaper" compares the previously shown items
+    r4 = chat(me, "which one is cheaper", conversation_id=r1["conversation_id"])
+    assert "cheapest" in r4["reply"].lower() and "GH₵" in r4["reply"]
+    # follow-up adds spice but KEEPS the GH₵45 budget and filling context
+    r2 = chat(me, "what about something spicy", conversation_id=r1["conversation_id"])
+    assert "Budget: up to GH₵45" in r2["filters"] and "Spicy" in r2["filters"]
+    assert all(i["price"] <= 45 for i in r2["items"])
+    assert [i["name"] for i in r2["items"]] == ["Spicy Jollof Chicken"]
+    # referential: "that one" describes the top suggestion
+    r3 = chat(me, "tell me about that one", conversation_id=r1["conversation_id"])
+    assert "Spicy Jollof Chicken" in r3["reply"]
+    # delivery question is answered honestly (fee/ETA at checkout, never invented)
+    r5 = chat(me, "can I get it delivered", conversation_id=r1["conversation_id"])
+    assert "deliver" in r5["reply"].lower() and "checkout" in r5["reply"].lower()
+
+
+def test_show_me_more_excludes_already_shown(client, world, make_user, login):
+    me = login(make_user())
+    r1 = chat(me, "rice")
+    first_ids = {i["id"] for i in r1["items"]}
+    assert first_ids
+    r2 = chat(me, "show me more", conversation_id=r1["conversation_id"])
+    assert not (first_ids & {i["id"] for i in r2["items"]}) or len(r2["items"]) < len(r1["items"])
+
+
+def test_idle_conversations_expire(client, world, make_user, login, db):
+    from datetime import timedelta
+    from app.core.timeutil import utcnow
+    from app.models.ai import AiConversation
+    from app.services import ai_service
+    me = login(make_user())
+    cid = chat(me, "spicy food")["conversation_id"]
+    conv = db.get(AiConversation, cid)
+    conv.last_activity_at = utcnow() - timedelta(days=31)
+    conv.created_at = utcnow() - timedelta(days=31)
+    db.commit()
+    assert ai_service.expire_stale(db) == 1
+    assert db.get(AiConversation, cid).status == "EXPIRED"
+    r = me.post("/api/ai/chat", json={"message": "hi", "conversation_id": cid})
+    assert r.status_code == 409
+
+
 # ---------------------------------------------------------------- review sentiment
 def test_sentiment_basics():
     pos = sentiment.analyse("Delicious jollof, fast delivery!", 5, 5)

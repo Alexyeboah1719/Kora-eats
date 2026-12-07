@@ -83,6 +83,9 @@ body.app { padding-bottom: 76px; }
 .ai-panel { position: fixed; right: 12px; bottom: 86px; z-index: 1050; width: min(400px, calc(100vw - 24px)); height: min(640px, 76vh); background: #fff; border: 1px solid var(--line); border-radius: 16px; box-shadow: 0 12px 40px rgba(0,0,0,.3); display: flex; flex-direction: column; overflow: hidden; }
 @media (min-width: 992px) { .ai-panel { bottom: 76px; right: 24px; } }
 .ai-panel header { background: var(--ink); color: #fff; padding: .75rem 1rem; display: flex; justify-content: space-between; align-items: center; }
+.ai-head-btns { display: flex; gap: .35rem; }
+.ai-head-btn { background: transparent; border: 0; color: #fff; font-size: 1rem; padding: .15rem .4rem; border-radius: 8px; line-height: 1; }
+.ai-head-btn:hover { background: rgba(255,255,255,.15); }
 .ai-msgs { flex: 1; overflow-y: auto; padding: .75rem; display: flex; flex-direction: column; gap: .6rem; background: var(--paper); }
 .ai-msg { max-width: 94%; padding: .6rem .8rem; border-radius: 12px; font-size: .92rem; }
 .ai-msg.bot { background: #fff; border: 1px solid var(--line); align-self: flex-start; }
