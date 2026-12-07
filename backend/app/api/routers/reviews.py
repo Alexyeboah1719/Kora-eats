@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, get_posthog
 from app.api.routers.vendor import require_vendor
 from app.core.errors import api_error
 from app.core.uploads import save_public_image
@@ -26,8 +26,11 @@ class ReviewIn(BaseModel):
 
 
 @router.post("/reviews", status_code=201)
-def create_review(data: ReviewIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return svc.review_out(svc.create(db, user, data.order_id, data.food_rating, data.vendor_rating, data.comment))
+def create_review(data: ReviewIn, user: User = Depends(get_current_user), db: Session = Depends(get_db), posthog_client=Depends(get_posthog)):
+    review = svc.create(db, user, data.order_id, data.food_rating, data.vendor_rating, data.comment)
+    if posthog_client is not None:
+        posthog_client.capture("review_created", properties={"food_rating": data.food_rating, "vendor_rating": data.vendor_rating, "has_comment": data.comment is not None})
+    return svc.review_out(review)
 
 
 @router.post("/reviews/{review_id}/image")

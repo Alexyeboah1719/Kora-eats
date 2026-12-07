@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, get_posthog
 from app.db.session import get_db
 from app.models.customer import Address
 from app.models.user import User
@@ -25,8 +25,10 @@ def get_cart(address_id: int | None = None, fulfillment: str = Query("DELIVERY",
 
 
 @router.post("/items")
-def add(data: CartAddIn, address_id: int | None = None, fulfillment: str = Query("DELIVERY", pattern="^(DELIVERY|PICKUP)$"), user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def add(data: CartAddIn, address_id: int | None = None, fulfillment: str = Query("DELIVERY", pattern="^(DELIVERY|PICKUP)$"), user: User = Depends(get_current_user), db: Session = Depends(get_db), posthog_client=Depends(get_posthog)):
     svc.add_item(db, user, data.menu_item_id, data.quantity, data.special_instructions, data.replace)
+    if posthog_client is not None:
+        posthog_client.capture("cart_item_added", properties={"quantity": data.quantity, "replaced_existing_cart": data.replace})
     return svc.view(db, user, _address(db, user, address_id), fulfillment)
 
 

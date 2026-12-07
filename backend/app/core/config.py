@@ -38,6 +38,11 @@ class Settings(BaseSettings):
     email_from: str = "KORA EATS <onboarding@resend.dev>"
     google_client_id: str = ""  # empty = Google sign-in disabled
     skip_email_verification: bool = False   # TEST ONLY: accounts are verified instantly, no OTP. Blocked in production.
+
+    # --- Analytics ---
+    # Keep these optional so deployments without PostHog configuration continue to boot.
+    posthog_project_token: str | None = None
+    posthog_host: str | None = None
     turnstile_site_key: str = ""    # public; served to the frontend so it can render the widget
     turnstile_secret_key: str = ""  # server only; empty = bot check disabled
 

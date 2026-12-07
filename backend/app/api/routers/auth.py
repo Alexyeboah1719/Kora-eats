@@ -1,6 +1,7 @@
 from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from posthog import identify_context, new_context
 
 from app.api.deps import get_current_user
 from app.core.config import get_settings
@@ -30,6 +31,15 @@ def _login_response(result: svc.Session_, response: Response) -> s.AuthResponse:
     return s.AuthResponse(user=svc.to_user_out(user))
 
 
+def _capture_auth_event(request: Request, user: User, event: str, properties: dict) -> None:
+    """Bind the newly authenticated user because auth routes precede get_current_user."""
+    posthog_client = getattr(request.app.state, "posthog", None)
+    if posthog_client is not None:
+        with new_context(client=posthog_client):
+            identify_context(str(user.id))
+            posthog_client.capture(event, properties=properties)
+
+
 @router.get("/config", response_model=s.AuthConfig)
 def auth_config() -> s.AuthConfig:
     """Public values the frontend needs (the Google client ID is public by design)."""
@@ -43,7 +53,8 @@ def auth_config() -> s.AuthConfig:
              dependencies=[Depends(rate_limit("register", 10, 3600))])
 def register(data: s.RegisterRequest, request: Request, background: BackgroundTasks, db: Session = Depends(get_db)):
     turnstile.require(data.turnstile_token, _ip(request))
-    svc.register(db, data, background, _ip(request), _ua(request), request.headers)
+    user = svc.register(db, data, background, _ip(request), _ua(request), request.headers)
+    _capture_auth_event(request, user, "user_registered", {"registration_method": "password"})
     if get_settings().skip_email_verification:
         return s.MessageResponse(message="Account created. Log in with your email and password.")
     return s.MessageResponse(message="Account created. We sent a verification code to your email.")
@@ -53,7 +64,9 @@ def register(data: s.RegisterRequest, request: Request, background: BackgroundTa
              dependencies=[Depends(rate_limit("verify_otp", 20, 600))])
 def verify_otp(data: s.VerifyOtpRequest, request: Request, response: Response,
                background: BackgroundTasks, db: Session = Depends(get_db)):
-    return _login_response(svc.verify_otp(db, data, background, _ip(request), _ua(request), request.headers), response)
+    result = svc.verify_otp(db, data, background, _ip(request), _ua(request), request.headers)
+    _capture_auth_event(request, result[0], "user_logged_in", {"login_method": "otp_verification"})
+    return _login_response(result, response)
 
 
 @router.post("/resend-otp", response_model=s.MessageResponse,
@@ -67,13 +80,17 @@ def resend_otp(data: s.ResendOtpRequest, background: BackgroundTasks, db: Sessio
 def login(data: s.LoginRequest, request: Request, response: Response,
           background: BackgroundTasks, db: Session = Depends(get_db)):
     turnstile.require(data.turnstile_token, _ip(request))
-    return _login_response(svc.login(db, data, background, _ip(request), _ua(request), request.headers), response)
+    result = svc.login(db, data, background, _ip(request), _ua(request), request.headers)
+    _capture_auth_event(request, result[0], "user_logged_in", {"login_method": "password"})
+    return _login_response(result, response)
 
 
 @router.post("/google", response_model=s.AuthResponse, dependencies=[Depends(rate_limit("google", 20, 300))])
 def google(data: s.GoogleLoginRequest, request: Request, response: Response, db: Session = Depends(get_db)):
     turnstile.require(data.turnstile_token, _ip(request))
-    return _login_response(svc.google_login(db, data.credential, _ip(request), _ua(request), data.accept_terms, request.headers), response)
+    result = svc.google_login(db, data.credential, _ip(request), _ua(request), data.accept_terms, request.headers)
+    _capture_auth_event(request, result[0], "user_logged_in", {"login_method": "google"})
+    return _login_response(result, response)
 
 
 @router.post("/refresh", response_model=s.AuthResponse, dependencies=[Depends(rate_limit("refresh", 60, 300))])

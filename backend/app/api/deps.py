@@ -4,6 +4,7 @@ or  user: User = Depends(get_current_user)"""
 import uuid
 
 from fastapi import Depends, Request
+from posthog import Posthog, identify_context
 from sqlalchemy.orm import Session
 
 from app.core.cookies import ACCESS_COOKIE
@@ -11,6 +12,11 @@ from app.core.errors import api_error
 from app.core.security import decode_access_token
 from app.db.session import get_db
 from app.models.user import User, UserRole
+
+
+def get_posthog(request: Request) -> Posthog | None:
+    """Return the shared PostHog client, or None when analytics is unconfigured."""
+    return getattr(request.app.state, "posthog", None)
 
 
 def get_current_user(request: Request, db: Session = Depends(get_db)) -> User:
@@ -27,6 +33,21 @@ def get_current_user(request: Request, db: Session = Depends(get_db)) -> User:
         user = None
     if user is None or not user.is_active:
         raise api_error(401, "not_authenticated", "Please log in.")
+
+    posthog_client = get_posthog(request)
+    if posthog_client is not None:
+        user_id = str(user.id)
+        # The ASGI middleware has opened this request's context, so all captures and
+        # exceptions after authentication inherit the authenticated user's stable ID.
+        identify_context(user_id)
+        posthog_client.set(
+            distinct_id=user_id,
+            properties={
+                "email": user.email,
+                "role": user.role.value,
+                "is_email_verified": user.is_email_verified,
+            },
+        )
     return user
 
 

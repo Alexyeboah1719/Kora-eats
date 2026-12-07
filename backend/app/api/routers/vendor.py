@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, File, Form, UploadFile
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, get_posthog
 from app.core import cache
 from app.core.errors import api_error
 from app.core.uploads import save_private_document, save_public_image
@@ -58,7 +58,7 @@ def _check_category(db: Session, category_id: int | None) -> None:
 
 # ----------------------------------------------------------------- onboarding
 @router.post("/apply", response_model=VendorProfileOut, status_code=201)
-def apply(data: VendorApplyIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def apply(data: VendorApplyIn, user: User = Depends(get_current_user), db: Session = Depends(get_db), posthog_client=Depends(get_posthog)):
     if user.role != UserRole.CUSTOMER:
         raise api_error(403, "wrong_role", "Only customer accounts can apply to become a vendor.")
     _check_category(db, data.category_id)
@@ -79,6 +79,8 @@ def apply(data: VendorApplyIn, user: User = Depends(get_current_user), db: Sessi
     v.hours.extend(VendorHour(weekday=d, opens_at=data.opens_at, closes_at=data.closes_at) for d in range(7))
     audit_service.record(db, "vendor_applied", user.id, detail=f"vendor={v.id}")
     db.commit()
+    if posthog_client is not None:
+        posthog_client.capture("vendor_application_submitted")
     return _out(v)
 
 
@@ -182,12 +184,14 @@ def list_menu(v: Vendor = Depends(require_vendor), db: Session = Depends(get_db)
 
 
 @router.post("/menu", response_model=MenuItemVendorOut, status_code=201)
-def add_item(data: MenuItemIn, v: Vendor = Depends(require_vendor), db: Session = Depends(get_db)):
+def add_item(data: MenuItemIn, v: Vendor = Depends(require_vendor), db: Session = Depends(get_db), posthog_client=Depends(get_posthog)):
     _check_category(db, data.category_id)
     it = MenuItem(vendor_id=v.id, **data.model_dump())
     db.add(it)
     db.commit()
     cache.invalidate("cat:")
+    if posthog_client is not None:
+        posthog_client.capture("menu_item_created", properties={"is_available": it.is_available})
     return it
 
 

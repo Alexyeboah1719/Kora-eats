@@ -99,7 +99,7 @@ def _accept_terms(db: Session, user: User) -> None:
 
 
 def register(db: Session, data: RegisterRequest, background: BackgroundTasks, ip: str | None,
-             ua: str | None = None, headers=None) -> None:
+             ua: str | None = None, headers=None) -> User:
     if not data.accept_terms:
         raise api_error(422, "terms_required", "Please read and accept the Terms and Conditions to create an account.")
     user = get_user_by_email(db, data.email)
@@ -126,6 +126,7 @@ def register(db: Session, data: RegisterRequest, background: BackgroundTasks, ip
     db.commit()
     if not user.is_email_verified:
         _queue_otp(db, user, background)
+    return user
 
 
 def verify_otp(db: Session, data: VerifyOtpRequest, background: BackgroundTasks, ip, ua, headers=None) -> Session_:

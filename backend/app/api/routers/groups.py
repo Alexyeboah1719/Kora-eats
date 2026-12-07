@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, get_posthog
 from app.core.rate_limit import rate_limit
 from app.db.session import get_db
 from app.models.user import User
@@ -14,8 +14,11 @@ guard = [Depends(rate_limit("group", 120, 300))]     # slows down anyone guessin
 
 
 @router.post("", status_code=201, dependencies=guard)
-def create(data: GroupCreateIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return svc.view(svc.create(db, user, data.vendor_id, data.name), user)
+def create(data: GroupCreateIn, user: User = Depends(get_current_user), db: Session = Depends(get_db), posthog_client=Depends(get_posthog)):
+    group = svc.create(db, user, data.vendor_id, data.name)
+    if posthog_client is not None:
+        posthog_client.capture("group_order_created")
+    return svc.view(group, user)
 
 
 @router.get("/{code}", dependencies=guard)
@@ -24,8 +27,11 @@ def get_group(code: str, user: User = Depends(get_current_user), db: Session = D
 
 
 @router.post("/{code}/join", dependencies=guard)
-def join(code: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return svc.view(svc.join(db, user, code), user)
+def join(code: str, user: User = Depends(get_current_user), db: Session = Depends(get_db), posthog_client=Depends(get_posthog)):
+    group = svc.join(db, user, code)
+    if posthog_client is not None:
+        posthog_client.capture("group_order_joined")
+    return svc.view(group, user)
 
 
 @router.post("/{code}/items", dependencies=guard)
@@ -44,9 +50,12 @@ def delete_item(code: str, line_id: int, user: User = Depends(get_current_user),
 
 
 @router.post("/{code}/checkout", dependencies=guard)
-def checkout(code: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def checkout(code: str, user: User = Depends(get_current_user), db: Session = Depends(get_db), posthog_client=Depends(get_posthog)):
     """Copies the whole group's food into the organizer's cart; returns that cart."""
-    return svc.checkout(db, user, code)
+    cart = svc.checkout(db, user, code)
+    if posthog_client is not None:
+        posthog_client.capture("group_order_checked_out")
+    return cart
 
 
 @router.post("/{code}/close", response_model=MessageResponse, dependencies=guard)

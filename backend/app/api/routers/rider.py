@@ -3,7 +3,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, File, UploadFile
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, get_posthog
 from app.core.errors import api_error
 from app.core.uploads import save_private_document
 from app.db.session import get_db
@@ -55,7 +55,7 @@ def _vehicle(v: str) -> VehicleType:
 
 # ------------------------------------------------------------------ onboarding
 @router.post("/apply", status_code=201)
-def apply(data: RiderApplyIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def apply(data: RiderApplyIn, user: User = Depends(get_current_user), db: Session = Depends(get_db), posthog_client=Depends(get_posthog)):
     if user.role != UserRole.CUSTOMER:
         raise api_error(403, "wrong_role", "Only customer accounts can apply to become a rider.")
     r = db.scalar(select(DeliveryRider).where(DeliveryRider.user_id == user.id))
@@ -69,6 +69,8 @@ def apply(data: RiderApplyIn, user: User = Depends(get_current_user), db: Sessio
         raise api_error(409, "already_applied", "You already have a rider application.")
     audit_service.record(db, "rider_applied", user.id)
     db.commit()
+    if posthog_client is not None:
+        posthog_client.capture("rider_application_submitted", properties={"vehicle_type": r.vehicle_type.value})
     return rider_out(r)
 
 
@@ -118,8 +120,11 @@ def deliveries(view: str = "active", r: DeliveryRider = Depends(require_rider), 
 
 
 @router.post("/deliveries/{order_id}/accept")
-def accept(order_id: int, background: BackgroundTasks, r: DeliveryRider = Depends(require_rider), db: Session = Depends(get_db)):
-    return svc.accept(db, r, order_id, background)
+def accept(order_id: int, background: BackgroundTasks, r: DeliveryRider = Depends(require_rider), db: Session = Depends(get_db), posthog_client=Depends(get_posthog)):
+    delivery = svc.accept(db, r, order_id, background)
+    if posthog_client is not None:
+        posthog_client.capture("delivery_accepted")
+    return delivery
 
 
 @router.post("/deliveries/{order_id}/accept-assignment")
@@ -155,8 +160,11 @@ def arrived(order_id: int, background: BackgroundTasks, data: WaitIn | None = No
 
 
 @router.post("/deliveries/{order_id}/delivered")
-def delivered(order_id: int, background: BackgroundTasks, r: DeliveryRider = Depends(require_rider), db: Session = Depends(get_db)):
-    return svc.deliver(db, r, order_id, background)
+def delivered(order_id: int, background: BackgroundTasks, r: DeliveryRider = Depends(require_rider), db: Session = Depends(get_db), posthog_client=Depends(get_posthog)):
+    delivery = svc.deliver(db, r, order_id, background)
+    if posthog_client is not None:
+        posthog_client.capture("delivery_completed")
+    return delivery
 
 
 class ReportIn(BaseModel):
