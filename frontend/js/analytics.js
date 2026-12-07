@@ -2,7 +2,7 @@
    The project API key is public by design (it can only write events, never read data).
    Get yours: PostHog → your project → Settings → Project API Key. */
 (function () {
-  var KEY = "phc_YOUR_POSTHOG_PROJECT_KEY";          // <-- paste your PostHog project API key here
+  var KEY = "phc_BpXdwHAJEzXPF92U3svrFNtBmgUbBYfiP6vM5Yq2HNPD";
   var HOST = "https://us.i.posthog.com";             // US cloud; use "https://eu.i.posthog.com" for EU
   if (!KEY || KEY.indexOf("phc_YOUR") === 0) return; // not configured yet: stay silent
 
