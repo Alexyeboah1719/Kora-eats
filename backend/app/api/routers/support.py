@@ -5,7 +5,7 @@ from pydantic import BaseModel, StringConstraints
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, get_posthog
 from app.core.errors import api_error
 from app.core.rate_limit import rate_limit
 from app.db.session import get_db
@@ -28,11 +28,13 @@ def _out(t: SupportTicket) -> dict:
 
 
 @router.post("/tickets", status_code=201, dependencies=[Depends(rate_limit("support", 10, 3600))])
-def create(data: TicketIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def create(data: TicketIn, user: User = Depends(get_current_user), db: Session = Depends(get_db), posthog_client=Depends(get_posthog)):
     if data.order_id and db.scalar(select(Order.id).where(Order.id == data.order_id, Order.customer_id == user.id)) is None:
         raise api_error(404, "not_found", "Order not found.")      # you can only raise tickets about your own orders
     t = SupportTicket(user_id=user.id, **data.model_dump())
     db.add(t); db.commit()
+    if posthog_client is not None:
+        posthog_client.capture("support_ticket_created", properties={"has_order": data.order_id is not None})
     return _out(t)
 
 

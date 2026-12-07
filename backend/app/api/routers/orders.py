@@ -2,7 +2,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, get_posthog
 from app.core.errors import api_error
 from app.db.session import get_db
 from app.models.orders import Order, OrderStatus
@@ -21,9 +21,12 @@ def _mine(db: Session, user: User, order_id: int) -> Order:
 
 
 @router.post("", status_code=201)
-def checkout(data: CheckoutIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def checkout(data: CheckoutIn, user: User = Depends(get_current_user), db: Session = Depends(get_db), posthog_client=Depends(get_posthog)):
     """Turns the cart into an order awaiting payment. Prices are recomputed here on the server."""
-    return svc.order_out(db, svc.create_order(db, user, data))
+    order = svc.create_order(db, user, data)
+    if posthog_client is not None:
+        posthog_client.capture("order_created", properties={"fulfillment_type": order.fulfillment_type.value, "payment_mode": order.payment_mode, "item_count": len(order.items)})
+    return svc.order_out(db, order)
 
 
 @router.get("")

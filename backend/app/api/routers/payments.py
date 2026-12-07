@@ -6,7 +6,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, get_posthog
 from app.core.config import get_settings
 from app.core.errors import api_error
 from app.core.rate_limit import rate_limit
@@ -25,19 +25,23 @@ KEY_RE = re.compile(r"^[A-Za-z0-9_\-]{8,64}$")
 @router.post("/orders/{order_id}/initiate", dependencies=[Depends(rate_limit("pay_init", 20, 300))])
 def initiate(order_id: int, background: BackgroundTasks, method: str | None = None,
              idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
-             user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+             user: User = Depends(get_current_user), db: Session = Depends(get_db), posthog_client=Depends(get_posthog)):
     """Creates (or returns the existing) payment and its hosted checkout URL. The Idempotency-Key header
     makes retries safe: the same key can never create a second payment."""
     if not idempotency_key or not KEY_RE.match(idempotency_key):
         raise api_error(400, "idempotency_key_required", "Send an Idempotency-Key header (8-64 letters, digits, - or _).")
     p = payment_service.initiate(db, user, order_id, idempotency_key, method or enabled_methods()[0], background)
+    if posthog_client is not None:
+        posthog_client.capture("payment_initiated", properties={"payment_method": p.method, "payment_status": p.status.value})
     return {"payment_id": p.id, "status": p.status.value, "checkout_url": p.checkout_url, "reference": p.reference}
 
 
 @router.get("/orders/{order_id}/verify", dependencies=[Depends(rate_limit("pay_verify", 60, 300))])
-def verify(order_id: int, background: BackgroundTasks, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def verify(order_id: int, background: BackgroundTasks, user: User = Depends(get_current_user), db: Session = Depends(get_db), posthog_client=Depends(get_posthog)):
     """The payment-result page calls this. The server asks the provider; the redirect itself proves nothing."""
     order = payment_service.verify_order(db, order_id, background, user)
+    if posthog_client is not None:
+        posthog_client.capture("payment_verified", properties={"order_status": order.status.value})
     return order_service.order_out(db, order)
 
 
@@ -48,12 +52,15 @@ def methods():
 
 
 @router.get("/by-reference/{reference}/verify", dependencies=[Depends(rate_limit("pay_verify", 60, 300))])
-def verify_by_reference(reference: str, background: BackgroundTasks, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def verify_by_reference(reference: str, background: BackgroundTasks, user: User = Depends(get_current_user), db: Session = Depends(get_db), posthog_client=Depends(get_posthog)):
     """Paystack sends the customer back with ?reference=...: resolve it to the customer's own order, then verify."""
     row = db.scalar(select(Payment).join(Order, Order.id == Payment.order_id).where(Payment.reference == reference, Order.customer_id == user.id))
     if row is None:
         raise api_error(404, "not_found", "Payment not found.")
-    return order_service.order_out(db, payment_service.verify_order(db, row.order_id, background, user))
+    order = payment_service.verify_order(db, row.order_id, background, user)
+    if posthog_client is not None:
+        posthog_client.capture("payment_verified", properties={"order_status": order.status.value})
+    return order_service.order_out(db, order)
 
 
 @router.get("")
