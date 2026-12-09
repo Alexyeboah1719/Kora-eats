@@ -213,7 +213,7 @@ def run_query(db: Session, user: User | None, p: nl_query.Parsed, pos) -> list:
     max_km = p.max_km if pos else None                    # distance can only be applied if we know where they are
     
     items = cat.search_items(
-        db, user, pos, q=" ".join(p.terms) or None, max_price=p.max_price, spicy=p.spicy, min_rating=p.min_rating,
+        db, user, pos, q=" ".join(p.terms) or None, min_price=p.min_price, max_price=p.max_price, spicy=p.spicy, min_rating=p.min_rating,
         max_prep=p.max_prep, max_km=max_km, sort="distance" if (p.sort == "distance" and pos) else
         ("price_asc" if p.sort == "price_asc" else "popular"), limit=60)
     if p.filling:
@@ -247,7 +247,7 @@ _CTX_STOP = STOP | nl_query.FLAGS | {"what", "about", "how", "which", "when", "w
                             "cheaper", "expensive", "lowest", "highest", "bigger", "smaller", "nearer", "closer",
                             "farther", "further", "earlier", "recommend", "recommended", "suggest", "suggested"}
 
-_CTX_FIELDS = ("max_price", "terms", "spicy", "filling", "vegetarian", "max_km", "near_me",
+_CTX_FIELDS = ("max_price", "min_price", "terms", "spicy", "filling", "vegetarian", "max_km", "near_me",
                "min_rating", "max_prep", "sort")
 
 
@@ -268,6 +268,7 @@ def _merge_parsed(prior: nl_query.Parsed, p: nl_query.Parsed) -> nl_query.Parsed
     from the conversation so far (budget, distance, dietary prefs, sort)."""
     m = nl_query.Parsed(text=p.text)
     m.max_price = p.max_price if p.max_price is not None else prior.max_price
+    m.min_price = p.min_price if p.min_price is not None else prior.min_price
     m.terms = list(p.terms) or list(prior.terms)
     m.spicy = p.spicy if p.spicy is not None else prior.spicy
     m.filling = p.filling or prior.filling
@@ -281,11 +282,9 @@ def _merge_parsed(prior: nl_query.Parsed, p: nl_query.Parsed) -> nl_query.Parsed
 
 
 def _unknown_food_words(text_lower: str, vocab: set[str]) -> list[str]:
-    out = []
-    for w in re.findall(r"[a-z]+", text_lower):
-        if len(w) >= 3 and w not in _CTX_STOP and nl_query.stem(w) not in vocab and w not in out:
-            out.append(w)
-    return out
+    """Candidate food words for an honest 'we don't have that' search: parser debris
+    (numbers, currencies, intent words) is already stripped by content_words."""
+    return nl_query.content_words(text_lower)[:5]
 
 
 def _referential_reply(text_lower: str, prior_items: list[dict]) -> dict | None:
@@ -433,9 +432,9 @@ def answer(db: Session, user: User | None, text: str, pos, prior: dict | None = 
     # Always try to search even if parsing is weak - extract food terms
     if (not p.understood or not p.terms) and prior_parsed is None:
         # Extract any food words from the text as search terms
-        food_words = [w for w in text_lower.split() if len(w) >= 3 and w not in STOP]
+        food_words = nl_query.content_words(text_lower)
         if food_words:
-            p.terms = food_words[:5]  # Use up to 5 words as search terms
+            p.terms = food_words[:5]
     
     notes = []
     if conversion_note:
@@ -471,7 +470,7 @@ def answer(db: Session, user: User | None, text: str, pos, prior: dict | None = 
     # If no items found, provide helpful suggestions
     reply = "I couldn't find anything matching " + (", ".join(filters) or "that") + "."
     if p.max_price is not None:
-        relaxed = nl_query.Parsed(**{**p.__dict__, "max_price": None})
+        relaxed = nl_query.Parsed(**{**p.__dict__, "max_price": None, "min_price": None})
         pricier = run_query(db, user, relaxed, pos)
         if pricier:
             cheapest = min(pricier, key=lambda i: i.price)

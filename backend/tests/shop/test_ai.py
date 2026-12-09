@@ -36,6 +36,22 @@ def test_parser_ignores_words_that_are_not_on_the_menu_and_plain_chat():
     assert nl_query.parse("hello there", VOCAB).understood is False
 
 
+def test_parser_price_ranges_quality_and_misspellings():
+    p = nl_query.parse("i want something nice between the budget of 1gh to 20gh", VOCAB)
+    assert p.min_price == 1 and p.max_price == 20 and p.min_rating == 4.0
+    assert "GH₵1 – GH₵20" in " ".join(p.explain())
+    for text in ("show me food between GH₵5 and GH₵30", "jollof from 10 to 50 cedis", "food GH₵1-20", "1gh and 20gh"):
+        q = nl_query.parse(text, VOCAB)
+        assert q.min_price is not None and q.max_price is not None and q.min_price < q.max_price
+    p = nl_query.parse("from GH₵15 upwards", VOCAB)
+    assert p.min_price == 15 and p.max_price is None
+    assert nl_query.parse("i dont have much money", VOCAB).sort == "price_asc"
+    assert nl_query.parse("nice jollof", VOCAB).min_rating == 4.0
+    # parser debris must never leak into search terms
+    assert nl_query.parse("between 1gh and 20gh", VOCAB).terms == []
+    assert nl_query.content_words("nice between buget 1gh 20gh") == []
+
+
 # ---------------------------------------------------------------- answers come from the database
 def chat(c, msg, **kw):
     r = c.post("/api/ai/chat", json={"message": msg, **kw})
