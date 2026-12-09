@@ -8,7 +8,7 @@ Dash.register("vendor", { id: "reviews", label: "Reviews", icon: "bi-star", asyn
     (d.reviews.length ? d.reviews.map((r) => `<div class="panel mb-2"><div class="d-flex justify-content-between"><strong>${App.esc(r.customer)}</strong><span class="meta">${App.fmtDate(r.created_at)}</span></div>
       <div class="rating">Food ${r.food_rating}/5 &middot; Service ${r.vendor_rating}/5 ${chip(r.sentiment)}</div>
       ${r.aspects && Object.keys(r.aspects).length ? `<div class="meta">${Object.entries(r.aspects).map(([k, v]) => `${k}: ${v.toLowerCase()}`).join(" &middot; ")}</div>` : ""}
-      ${r.comment ? `<p class="mb-0 mt-1">${App.esc(r.comment)}</p>` : ""}${r.image_url ? `<img class="rounded mt-2" src="${App.esc(r.image_url)}" alt="Review photo" style="max-height:140px">` : ""}</div>`).join("") : App.empty("bi-star", "No reviews yet", "Reviews appear after customers receive their orders."));
+      ${r.comment ? `<p class="mb-0 mt-1">${App.esc(r.comment)}</p>` : ""}${r.image_url ? `<img loading="lazy" decoding="async" class="rounded mt-2" src="${App.esc(r.image_url)}" alt="Review photo" style="max-height:140px">` : ""}</div>`).join("") : App.empty("bi-star", "No reviews yet", "Reviews appear after customers receive their orders."));
   const ins = await App.call("/vendor/reviews/insights");
   if (ins && ins.reviews_analysed) {
     const slot = el.querySelector("#sentiment-slot");

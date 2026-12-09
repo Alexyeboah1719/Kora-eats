@@ -84,7 +84,7 @@
 
   function renderReview() {
     const slot = document.getElementById("review-slot"); if (!slot) return;
-    if (order.review) { slot.innerHTML = `<div class="panel"><h2 class="h6">Your review</h2><div class="rating">Food ${"&#9733;".repeat(order.review.food_rating)} &middot; Vendor ${"&#9733;".repeat(order.review.vendor_rating)}</div>${order.review.comment ? `<p class="mb-0">${App.esc(order.review.comment)}</p>` : ""}${order.review.image_url ? `<img class="mt-2 rounded" src="${App.esc(order.review.image_url)}" alt="Review photo" style="max-width:100%;max-height:200px">` : ""}</div>`; return; }
+    if (order.review) { slot.innerHTML = `<div class="panel"><h2 class="h6">Your review</h2><div class="rating">Food ${"&#9733;".repeat(order.review.food_rating)} &middot; Vendor ${"&#9733;".repeat(order.review.vendor_rating)}</div>${order.review.comment ? `<p class="mb-0">${App.esc(order.review.comment)}</p>` : ""}${order.review.image_url ? `<img class="mt-2 rounded" src="${App.esc(order.review.image_url)}" alt="Review photo" loading="lazy" decoding="async" style="max-width:100%;max-height:200px">` : ""}</div>`; return; }
     if (!order.can_review) { slot.innerHTML = ""; return; }
     const stars = (k) => `<div class="stars" data-k="${k}" role="radiogroup" aria-label="${k} rating">${[1, 2, 3, 4, 5].map((n) => `<button type="button" data-n="${n}" aria-label="${n} star${n > 1 ? "s" : ""}">&#9733;</button>`).join("")}</div>`;
     slot.innerHTML = `<form class="panel" id="rv" novalidate><h2 class="h6">How was your order?</h2>

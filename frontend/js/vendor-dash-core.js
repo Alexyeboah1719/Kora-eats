@@ -38,7 +38,7 @@
       const items = await App.call("/vendor/menu"); if (!items) return;
       el.innerHTML = `<div class="d-flex justify-content-between mb-3"><span class="meta">${items.length} item(s)</span><button class="btn btn-dark" id="add-item"><i class="bi bi-plus-lg"></i> Add food</button></div>` +
         (items.length ? Dash.table(["", "Name", "Price", "Prep", "Available", ""], items.map((i) => `<tr>
-          <td style="width:56px">${i.image_url ? `<img src="${App.esc(i.image_url)}" alt="" width="44" height="44" style="object-fit:cover;border-radius:8px" onerror="this.remove()">` : '<i class="bi bi-image text-muted fs-4"></i>'}</td>
+          <td style="width:56px">${i.image_url ? `<img loading="lazy" decoding="async" src="${App.esc(i.image_url)}" alt="" width="44" height="44" style="object-fit:cover;border-radius:8px" onerror="this.remove()">` : '<i class="bi bi-image text-muted fs-4"></i>'}</td>
           <td><strong>${App.esc(i.name)}</strong><div class="meta">${[...i.dietary, ...i.traits].map((x) => x.replace(/_/g, " ")).join(", ") || App.esc(i.tags)}${i.allergens.length && !i.dietary_declared ? ' <span class="text-warning">(allergens not confirmed)</span>' : ""}</div></td><td>${App.money(i.price)}</td><td>${i.prep_minutes} min</td>
           <td><div class="form-check form-switch"><input class="form-check-input" type="checkbox" role="switch" data-avail="${i.id}" ${i.is_available ? "checked" : ""} aria-label="Available"></div></td>
           <td class="text-end text-nowrap"><label class="btn btn-sm btn-outline-dark mb-0">Photo<input type="file" hidden accept="image/jpeg,image/png,image/webp" data-img="${i.id}"></label>
@@ -63,7 +63,7 @@
     const [v, cs, tx] = await Promise.all([App.call("/vendor/me"), App.call("/categories"), App.call("/taxonomy")]); if (!v || !tx) return;
     const typeLabel = (tx.business_types.find((t) => t.id === v.business_type) || {}).label || v.business_type;
     el.innerHTML = `<form class="panel" id="pf" novalidate><div class="row g-3">
-      <div class="col-12"><div class="panel d-flex gap-3 align-items-center flex-wrap"><img src="/api/vendors/${v.id}/qr.svg" width="110" height="110" alt="Your menu QR code" onerror="this.parentElement.remove()">
+      <div class="col-12"><div class="panel d-flex gap-3 align-items-center flex-wrap"><img loading="lazy" decoding="async" src="/api/vendors/${v.id}/qr.svg" width="110" height="110" alt="Your menu QR code" onerror="this.parentElement.remove()">
         <div><strong>Your menu QR code</strong><div class="meta mb-2">Print it for your counter or window. Customers scan it to open your menu.</div>
         <button type="button" class="btn btn-sm btn-outline-dark" id="vqr-share"><i class="bi bi-printer"></i> Print or share</button></div></div></div>
       <div class="col-12"><span class="status-pill">${App.esc(typeLabel)}</span> <span class="meta">To change your seller type, contact support.</span></div>
@@ -80,8 +80,8 @@
       <div class="col-md-4"><label class="form-label" for="p-digital">Ghana Post GPS</label><input class="form-control" id="p-digital" value="${App.esc(v.digital_address || "")}" placeholder="GA-543-4531"></div>
       <div class="col-12"><label class="form-label" for="p-addr">Address</label><input class="form-control" id="p-addr" value="${App.esc(v.address_text)}" required></div>
       <div class="col-12"><div id="map-slot"></div><span class="meta" id="p-coords">Location: ${v.latitude.toFixed(5)}, ${v.longitude.toFixed(5)}</span></div>
-      <div class="col-md-6"><label class="form-label">Logo</label><div class="d-flex gap-2 align-items-center">${v.logo_url ? `<img src="${App.esc(v.logo_url)}" alt="" width="48" height="48" style="border-radius:10px;object-fit:cover" onerror="this.remove()">` : ""}<input class="form-control" type="file" id="p-logo" accept="image/jpeg,image/png,image/webp"></div></div>
-      <div class="col-md-6"><label class="form-label">Cover image</label><div class="d-flex gap-2 align-items-center">${v.cover_url ? `<img src="${App.esc(v.cover_url)}" alt="" width="80" height="48" style="border-radius:10px;object-fit:cover" onerror="this.remove()">` : ""}<input class="form-control" type="file" id="p-cover" accept="image/jpeg,image/png,image/webp"></div></div>
+      <div class="col-md-6"><label class="form-label">Logo</label><div class="d-flex gap-2 align-items-center">${v.logo_url ? `<img loading="lazy" decoding="async" src="${App.esc(v.logo_url)}" alt="" width="48" height="48" style="border-radius:10px;object-fit:cover" onerror="this.remove()">` : ""}<input class="form-control" type="file" id="p-logo" accept="image/jpeg,image/png,image/webp"></div></div>
+      <div class="col-md-6"><label class="form-label">Cover image</label><div class="d-flex gap-2 align-items-center">${v.cover_url ? `<img loading="lazy" decoding="async" src="${App.esc(v.cover_url)}" alt="" width="80" height="48" style="border-radius:10px;object-fit:cover" onerror="this.remove()">` : ""}<input class="form-control" type="file" id="p-cover" accept="image/jpeg,image/png,image/webp"></div></div>
       <div class="col-12"><div id="form-alert" class="alert alert-danger d-none" role="alert"></div><button class="btn btn-dark">Save profile</button></div></div></form>
     <div class="panel mt-3" id="cod-panel"><h2 class="h6">Pay on delivery (COD)</h2><div class="d-flex align-items-center justify-content-between flex-wrap gap-2">
       <div class="meta" id="cod-info">Loading…</div>

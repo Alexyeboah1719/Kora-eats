@@ -8,6 +8,6 @@ window.addEventListener("vendor:loaded", async (e) => {
   slot.innerHTML = `<div class="section-title"><span>Reviews${v.rating_count ? ` (${v.rating_count})` : ""}</span></div>` + (list.length ? `<div class="row g-2">${list.map((r) => `<div class="col-md-6"><div class="panel h-100">
     <div class="d-flex justify-content-between"><strong>${App.esc(r.customer)}</strong><span class="meta">${App.timeAgo(r.created_at)}</span></div>
     <div class="rating">Food ${stars(r.food_rating)} <span class="meta">&middot;</span> Service ${stars(r.vendor_rating)}</div>
-    ${r.comment ? `<p class="mb-1 mt-1">${App.esc(r.comment)}</p>` : ""}${r.image_url ? `<img class="rounded mt-1" src="${App.esc(r.image_url)}" alt="Photo from review" style="max-width:100%;max-height:160px">` : ""}</div></div>`).join("")}</div>`
+    ${r.comment ? `<p class="mb-1 mt-1">${App.esc(r.comment)}</p>` : ""}${r.image_url ? `<img loading="lazy" decoding="async" class="rounded mt-1" src="${App.esc(r.image_url)}" alt="Photo from review" style="max-width:100%;max-height:160px">` : ""}</div></div>`).join("")}</div>`
     : App.empty("bi-star", "No reviews yet", "Be the first to order and review."));
 });

@@ -89,8 +89,7 @@ const App = (() => {
   // ---------------------------------------------------------------- shared UI pieces
   const placeholderIcon = (cat) => "bi-egg-fried";
   function imageBlock(url, icon = "bi-egg-fried") {
-    return url ? `<div class="ph" style="background-image:url('${esc(url)}')" role="img"></div>`
-               : `<div class="ph"><i class="bi ${icon}" aria-hidden="true"></i></div>`;
+    return `<div class="ph">${url ? `<img src="${esc(url)}" alt="" loading="lazy" decoding="async">` : `<i class="bi ${icon}" aria-hidden="true"></i>`}</div>`;
   }
   function vendorCard(v) {
     return `<a class="v-card" href="/vendor.html?id=${v.id}">
