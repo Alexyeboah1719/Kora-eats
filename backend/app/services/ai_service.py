@@ -278,6 +278,7 @@ def _merge_parsed(prior: nl_query.Parsed, p: nl_query.Parsed) -> nl_query.Parsed
     m.min_rating = p.min_rating if p.min_rating is not None else prior.min_rating
     m.max_prep = p.max_prep if p.max_prep is not None else prior.max_prep
     m.sort = p.sort if p.sort != "popular" else prior.sort
+    m.corrections = list(p.corrections)
     return m
 
 
@@ -437,6 +438,9 @@ def answer(db: Session, user: User | None, text: str, pos, prior: dict | None = 
             p.terms = food_words[:5]
     
     notes = []
+    if p.corrections:
+        notes.append("I read " + ", ".join(f"'{a}' as '{b}'" for a, b in p.corrections[:3]) +
+                     " — did you mean that? Tell me if I got it wrong.")
     if conversion_note:
         notes.append(conversion_note)
     if p.near_me and not pos:

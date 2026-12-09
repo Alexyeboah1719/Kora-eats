@@ -4,6 +4,7 @@ Rule-based on purpose: a language model could invent vendors/prices. This parser
 constraints from the words ("under GH₵50", "spicy", "within 3 km"); the answer then comes from
 real database rows. Food words are matched against a vocabulary built from the live menu.
 """
+import difflib
 import re
 from dataclasses import dataclass, field
 
@@ -55,6 +56,7 @@ class Parsed:
     min_rating: float | None = None
     max_prep: int | None = None
     sort: str = "popular"
+    corrections: list[tuple[str, str]] = field(default_factory=list)   # (what they typed, what we read it as)
 
     def explain(self) -> list[str]:
         """Human-readable list of what was understood (shown to the user so nothing is hidden)."""
@@ -83,6 +85,8 @@ class Parsed:
             out.append(f"Ready in {self.max_prep} min or less")
         if self.sort == "price_asc":
             out.append("Cheapest first")
+        for typed, meant in self.corrections:
+            out.append(f"Read '{typed}' as '{meant}'")
         return out
 
     @property
@@ -130,6 +134,27 @@ def _ranges(t: str) -> tuple[str, list[tuple[float, float]]]:
             ranges.append((lo, hi))
             spans.remove((s, e))
     return masked, ranges[:1] if ranges else []
+
+
+# canonical flag words -> what they set, for typo-tolerant intent matching
+FLAG_WORDS = {"spicy": "spicy", "hot": "spicy", "pepper": "spicy", "peppery": "spicy", "fiery": "spicy",
+              "mild": "mild", "filling": "filling", "hearty": "filling", "heavy": "filling",
+              "cheap": "cheap", "cheapest": "cheap", "affordable": "cheap", "inexpensive": "cheap",
+              "quick": "quick", "fast": "quick", "vegetarian": "veg", "veggie": "veg", "vegan": "veg", "vegitrian": "veg"}
+
+
+def _fuzzy(word: str, choices, cutoff: float = 0.78, min_len: int = 5) -> str | None:
+    """Closest match for a misspelled word, or None. Short words are too risky to guess."""
+    if len(word) < min_len:
+        return None
+    m = difflib.get_close_matches(word, list(choices), n=1, cutoff=cutoff)
+    return m[0] if m else None
+
+
+def _flag_fuzzy(w: str) -> str | None:
+    """Typo-tolerant match against flag vocabulary; returns the matched KEY.
+    4-letter words allowed at a stricter cutoff (e.g. 'spcy' -> 'spicy')."""
+    return _fuzzy(w, FLAG_WORDS.keys(), cutoff=0.82, min_len=4)
 
 
 def content_words(text: str) -> list[str]:
@@ -213,25 +238,43 @@ def parse(text: str, vocab: set[str] | None = None) -> Parsed:
     elif re.search(r"\b(quick|fast|hurry|asap|urgent)\b", t_eval):
         p.max_prep = 15
 
-    # ---- flags & quality
-    if re.search(r"\b(not spicy|no pepper|mild|without pepper|no spice|non-spicy)\b", t_eval):
+    # ---- flags & quality (exact first, then typo-tolerant)
+    tokens = re.findall(r"[a-z]+", t_eval)
+    flagged = set()
+    for w in tokens:
+        if w in FLAG_WORDS:
+            flagged.add(FLAG_WORDS[w])
+            continue
+        fm = _flag_fuzzy(stem(w)) or _flag_fuzzy(w)
+        if fm:
+            flagged.add(FLAG_WORDS[fm])
+            p.corrections.append((w, fm))
+    if "mild" in flagged or re.search(r"\b(not spicy|no pepper|without pepper|no spice|non-spicy)\b", t_eval):
         p.spicy = False
-    elif re.search(r"\b(spicy|hot|pepper|peppery|fiery)\b", t_eval):
+    elif "spicy" in flagged:
         p.spicy = True
-    p.filling = bool(re.search(r"\b(filling|hearty|heavy|big portion|full up|very hungry|starving|chop well)\b", t_eval))
-    p.vegetarian = bool(re.search(r"\b(vegetarian|veggie|vegan|no meat)\b", t_eval))
-    if re.search(r"\b(cheap|cheapest|affordable|budget friendly|inexpensive|cheaper)\b", t_eval) or CHEAP_PHRASES.search(t_eval):
+    p.filling = "filling" in flagged or bool(re.search(r"\b(big portion|full up|very hungry|starving|chop well)\b", t_eval))
+    p.vegetarian = "veg" in flagged
+    if "cheap" in flagged or CHEAP_PHRASES.search(t_eval):
         p.sort = "price_asc"
+    if "quick" in flagged and p.max_prep is None:
+        p.max_prep = 15
     # "something nice / good food" -> surface well-rated vendors (we never invent a rating ourselves)
     if p.min_rating is None and re.search(r"\b(" + "|".join(sorted(QUALITY, key=len, reverse=True)) + r")\b", t_eval):
         p.min_rating = 4.0
 
-    # ---- food words (only words that really exist on the menu)
+    # ---- food words: exact menu-vocab match first, then fuzzy "did you mean" correction
     if vocab:
         seen: list[str] = []
         for w in re.findall(r"[a-z]+", t_eval):
+            if len(w) < 3 or w in STOP or w in FLAGS or w in QUALITY:
+                continue
             s = stem(w)
-            if len(w) >= 3 and w not in STOP and w not in FLAGS and w not in QUALITY and s in vocab and s not in seen:
-                seen.append(s)
+            hit = s if s in vocab else (_fuzzy(s, vocab, cutoff=0.72) or (s != w and _fuzzy(w, vocab, cutoff=0.72)))
+            if hit and hit not in seen:
+                seen.append(hit)
+                if hit != s:
+                    p.corrections.append((w, hit))
         p.terms = seen
+    p.corrections = list(dict.fromkeys(p.corrections))
     return p

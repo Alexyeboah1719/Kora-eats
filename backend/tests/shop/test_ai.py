@@ -52,6 +52,23 @@ def test_parser_price_ranges_quality_and_misspellings():
     assert nl_query.content_words("nice between buget 1gh 20gh") == []
 
 
+def test_parser_fuzzy_corrections():
+    # misspelled menu words are corrected to real items and the correction is disclosed
+    p = nl_query.parse("i want jolef rice", VOCAB)
+    assert "jollof" in p.terms and ("jolef", "jollof") in p.corrections
+    assert any("jolef" in line and "jollof" in line for line in p.explain())
+    p = nl_query.parse("jolefs and rice", VOCAB)
+    assert "jollof" in p.terms
+    # misspelled intent words map to the right filters
+    p = nl_query.parse("spcy rice please", VOCAB)
+    assert p.spicy is True and ("spcy", "spicy") in p.corrections
+    p = nl_query.parse("i want vegeterian options", VOCAB)
+    assert p.vegetarian and ("vegeterian", "vegetarian") in p.corrections
+    # gibberish is never guessed into a menu word
+    p = nl_query.parse("zzzzq rice", VOCAB)
+    assert p.corrections == [] and "zzzzq" not in p.terms
+
+
 # ---------------------------------------------------------------- answers come from the database
 def chat(c, msg, **kw):
     r = c.post("/api/ai/chat", json={"message": msg, **kw})
