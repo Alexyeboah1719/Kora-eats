@@ -130,3 +130,22 @@ class AiTrainingRun(Base):
     error: Mapped[str | None] = mapped_column(String(500))
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ChatAlias(Base):
+    """Corrections the chat assistant showed ("I read 'jolef' as 'jollof'") and how users
+    responded. Confirmed pairs become learned aliases the parser applies before fuzzy
+    matching; rejected pairs are never guessed again. Every count is real user behaviour."""
+    __tablename__ = "chat_aliases"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    typed: Mapped[str] = mapped_column(String(60), index=True)            # what the user typed
+    meant: Mapped[str] = mapped_column(String(60))                         # what the AI read it as
+    kind: Mapped[str] = mapped_column(String(10), default="menu")          # menu | flag
+    shown: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    confirmations: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    rejections: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    __table_args__ = (Index("ix_chat_aliases_pair", "typed", "meant", "kind", unique=True),)

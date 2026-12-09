@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.core.money import cedis
 from app.core.timeutil import utcnow
-from app.models.ai import AiConversation, AiMessage, CustomerPreference
+from app.models.ai import AiConversation, AiMessage, ChatAlias, CustomerPreference
 from app.models.catalog import Category, MenuItem
 from app.models.orders import Order, OrderStatus
 from app.models.user import User
@@ -206,6 +206,14 @@ def _vocab(db: Session) -> set[str]:
     rows = db.execute(select(MenuItem.name, MenuItem.tags).where(MenuItem.vendor_id.in_(select(visible.c.id)))).all()
     cats = db.execute(select(Category.name, Category.slug).where(Category.is_active)).all()
     return nl_query.build_vocab([(a, b) for a, b in rows] + [(a, "") for a, _ in cats])
+
+
+def _aliases(db: Session) -> dict[str, tuple[str, str]]:
+    """Learned 'did you mean' corrections that users actually confirmed. Rejected pairs are
+    excluded so a wrong guess is never repeated. Keyed by what the user typed (lowercase)."""
+    rows = db.scalars(select(ChatAlias).where(ChatAlias.confirmations > ChatAlias.rejections,
+                                            ChatAlias.confirmations >= 1)).all()
+    return {r.typed.lower(): (r.meant, r.kind) for r in rows}
 
 
 def run_query(db: Session, user: User | None, p: nl_query.Parsed, pos) -> list:
@@ -404,7 +412,8 @@ def answer(db: Session, user: User | None, text: str, pos, prior: dict | None = 
     
     # Parse the processed text
     vocab = _vocab(db)
-    p = nl_query.parse(processed_text, vocab)
+    aliases = _aliases(db)
+    p = nl_query.parse(processed_text, vocab, aliases=aliases)
 
     # If currency was converted, mention it
     conversion_note = ""
@@ -415,7 +424,7 @@ def answer(db: Session, user: User | None, text: str, pos, prior: dict | None = 
 
     # If the parser didn't understand anything, try original text
     if not p.understood:
-        p = nl_query.parse(text, vocab)
+        p = nl_query.parse(text, vocab, aliases=aliases)
 
     # Carry the conversation's context into this turn: follow-ups like "what about something
     # spicy?" or "which is cheaper?" keep the budget/preferences already established.
@@ -604,6 +613,50 @@ def _dump_items(items: list) -> list:
     return [_jsonable(i.model_dump() if hasattr(i, "model_dump") else i) for i in items]
 
 
+_NEGATION = re.compile(r"\b(wrong|didn'?t mean|did not mean|not what i meant|that'?s not|no i meant|"
+                       r"actually i meant|incorrect|you misunderstood)\b")
+_AFFIRM = re.compile(r"^\s*(yes|yeah|yep|yup|ok|okay|sure|show me( more)?|the first one|that one|"
+                     r"add it|more|perfect|great|correct|exactly)\b")
+
+
+def _alias_row(db: Session, typed: str, meant: str, kind: str) -> ChatAlias:
+    row = db.scalar(select(ChatAlias).where(ChatAlias.typed == typed, ChatAlias.meant == meant,
+                                          ChatAlias.kind == kind))
+    if row is None:
+        row = ChatAlias(typed=typed, meant=meant, kind=kind, shown=0, confirmations=0, rejections=0)
+        db.add(row)
+    return row
+
+
+def _resolve_pending_corrections(db: Session, prior_ctx: dict | None, text: str) -> None:
+    """The user's reply to a 'did you mean' correction is the training signal:
+    explicit negation -> rejection; repeating the corrected word or a short affirmative -> confirmation.
+    Anything else resolves nothing — we never guess that silence means agreement."""
+    pending = (prior_ctx or {}).get("pending_corrections") or []
+    if not pending:
+        return
+    t = text.lower().strip()
+    stems = {nl_query.stem(w) for w in re.findall(r"[a-z]+", t)}
+    rejected = bool(_NEGATION.search(t))
+    affirmed = bool(_AFFIRM.match(t))
+    for typed, meant in pending[:5]:
+        kind = "flag" if meant in nl_query.FLAG_WORDS or nl_query.FLAG_WORDS.get(meant) else "menu"
+        row = _alias_row(db, typed, meant, kind)
+        if rejected:
+            row.rejections += 1
+        elif affirmed or nl_query.stem(meant.split()[0]) in stems:
+            row.confirmations += 1
+        row.last_seen_at = utcnow()
+
+
+def _record_corrections_shown(db: Session, p: nl_query.Parsed | None) -> None:
+    for typed, meant in (p.corrections if p else []):
+        kind = "flag" if meant in nl_query.FLAG_WORDS or nl_query.FLAG_WORDS.get(meant) else "menu"
+        row = _alias_row(db, typed.lower(), meant, kind)
+        row.shown += 1
+        row.last_seen_at = utcnow()
+
+
 def _item_id(i) -> int | None:
     return i.get("id") if isinstance(i, dict) else getattr(i, "id", None)
 
@@ -639,6 +692,8 @@ def chat(db: Session, user: User | None, text: str, pos, conversation_id: int | 
                     raise
 
     prior = (conv.context or {}) if conv else None
+    if conv is not None:
+        _resolve_pending_corrections(db, prior, text)
     result = answer(db, user, text, pos, prior=prior)
 
     if conv is not None:
@@ -648,7 +703,9 @@ def chat(db: Session, user: User | None, text: str, pos, conversation_id: int | 
                          filters=result["filters"]))
         if result["parsed"] is not None:
             conv.context = {"parsed": _parsed_dict(result["parsed"]),
-                            "items": _dump_items(result["items"]) or (conv.context or {}).get("items") or []}
+                            "items": _dump_items(result["items"]) or (conv.context or {}).get("items") or [],
+                            "pending_corrections": [[t, m] for t, m in result["parsed"].corrections[:5]]}
+            _record_corrections_shown(db, result["parsed"])
         conv.last_activity_at = utcnow()
         if user is not None:
             learn(db, user, result["parsed"])

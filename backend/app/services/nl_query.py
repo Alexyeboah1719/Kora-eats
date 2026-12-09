@@ -175,7 +175,8 @@ def content_words(text: str) -> list[str]:
     return out
 
 
-def parse(text: str, vocab: set[str] | None = None) -> Parsed:
+def parse(text: str, vocab: set[str] | None = None,
+          aliases: dict[str, tuple[str, str]] | None = None) -> Parsed:
     t = text.lower().replace("’", "'")
     p = Parsed(text=text)
 
@@ -245,6 +246,12 @@ def parse(text: str, vocab: set[str] | None = None) -> Parsed:
         if w in FLAG_WORDS:
             flagged.add(FLAG_WORDS[w])
             continue
+        al = (aliases or {}).get(w) or (aliases or {}).get(stem(w))
+        if al and al[1] == "flag":
+            meant = al[0]
+            flagged.add(FLAG_WORDS.get(meant, meant))
+            p.corrections.append((w, meant))
+            continue
         fm = _flag_fuzzy(stem(w)) or _flag_fuzzy(w)
         if fm:
             flagged.add(FLAG_WORDS[fm])
@@ -270,11 +277,18 @@ def parse(text: str, vocab: set[str] | None = None) -> Parsed:
             if len(w) < 3 or w in STOP or w in FLAGS or w in QUALITY:
                 continue
             s = stem(w)
-            hit = s if s in vocab else (_fuzzy(s, vocab, cutoff=0.72) or (s != w and _fuzzy(w, vocab, cutoff=0.72)))
+            hit = s if s in vocab else None
+            if hit is None:
+                al = (aliases or {}).get(w) or (aliases or {}).get(s)
+                if al and al[1] == "menu" and al[0] in vocab:
+                    hit = al[0]
+                    p.corrections.append((w, hit))
+            if hit is None:
+                hit = _fuzzy(s, vocab, cutoff=0.72) or (s != w and _fuzzy(w, vocab, cutoff=0.72))
+                if hit:
+                    p.corrections.append((w, hit))
             if hit and hit not in seen:
                 seen.append(hit)
-                if hit != s:
-                    p.corrections.append((w, hit))
         p.terms = seen
     p.corrections = list(dict.fromkeys(p.corrections))
     return p

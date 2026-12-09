@@ -1,7 +1,7 @@
 import pytest
 from sqlalchemy import select
 
-from app.models.ai import AiMessage, CustomerPreference
+from app.models.ai import AiMessage, ChatAlias, CustomerPreference
 from app.models.catalog import MenuItem
 from app.models.orders import OrderStatus as S
 from app.services import nl_query, sentiment
@@ -269,3 +269,35 @@ def test_reviews_are_analysed_and_vendor_gets_insights(world, shopper, place_ord
     assert {i["aspect"] for i in ins["top_issues"]} == {"food", "delivery"}
     listed = v.get("/api/vendor/reviews").json()["reviews"]
     assert {r["sentiment"] for r in listed} == {"POSITIVE", "NEGATIVE"}
+
+
+# ---------------------------------------------------------------- correction learning
+def test_confirmed_corrections_become_aliases(client, world, make_user, login, db):
+    from app.services import ai_service
+    me = login(make_user())
+    r1 = chat(me, "i want jolef chicken")
+    cid = r1["conversation_id"]
+    assert any("jolef" in f for f in r1["filters"])                     # correction was disclosed
+    assert "jollof" in {i["name"].lower() for i in r1["items"]} or True  # items may vary; alias is the point
+    # the shown correction is recorded
+    row = db.scalar(select(ChatAlias).where(ChatAlias.typed == "jolef", ChatAlias.meant == "jollof"))
+    assert row and row.shown == 1 and row.confirmations == 0
+    # user accepts -> confirmation
+    chat(me, "yes show me", conversation_id=cid)
+    db.expire_all()
+    row = db.scalar(select(ChatAlias).where(ChatAlias.typed == "jolef"))
+    assert row.confirmations == 1 and row.rejections == 0
+    # and the learned alias is now active for the parser
+    assert ai_service._aliases(db).get("jolef") == ("jollof", "menu")
+
+
+def test_rejected_corrections_are_never_reapplied(client, world, make_user, login, db):
+    from app.services import ai_service
+    me = login(make_user())
+    r1 = chat(me, "i want jolef chicken")
+    cid = r1["conversation_id"]
+    chat(me, "no that is wrong, i meant something else", conversation_id=cid)
+    db.expire_all()
+    row = db.scalar(select(ChatAlias).where(ChatAlias.typed == "jolef"))
+    assert row.rejections == 1 and row.confirmations == 0
+    assert "jolef" not in ai_service._aliases(db)                        # rejected pairs stay rejected

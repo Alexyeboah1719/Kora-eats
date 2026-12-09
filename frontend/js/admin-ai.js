@@ -6,7 +6,7 @@ Dash.register("admin", { id: "ai", label: "AI intelligence", icon: "bi-cpu", asy
   const money = (v) => "GH₵" + num(v);
   const LABEL = { feed: "For you feed", afford: "What can I afford?", craving: "Craving", assistant: "Assistant", group: "Group AI" };
   const TABS = [["overview", "Overview"], ["models", "Models"], ["intelligence", "Customer intelligence"],
-                ["predictions", "Predictions"], ["activity", "Activity"]];
+                ["predictions", "Predictions"], ["activity", "Activity"], ["chats", "Chats"]];
 
   el.innerHTML = `<div class="d-flex gap-2 flex-wrap mb-3">${TABS.map(([k, l]) =>
     `<button class="btn btn-sm" data-tab="${k}">${l}</button>`).join("")}</div><div id="ai-body"><p class="meta">Loading…</p></div>`;
@@ -112,12 +112,53 @@ Dash.register("admin", { id: "ai", label: "AI intelligence", icon: "bi-cpu", asy
       <p class="meta mt-3">Recommendation decisions (impressions/clicks/orders) are the engine's logged outcomes — see Overview for the funnel. Assistant replies and conversations are counted from stored chat history.</p>`;
   }
 
+  async function loadChats() {
+    const [s, c, a] = await Promise.all([
+      App.call("/admin/ai/chat/stats", { params: { days } }),
+      App.call("/admin/ai/chat/conversations", { params: { days, limit: 50 } }),
+      App.call("/admin/ai/chat/aliases", { params: { limit: 50 } })]);
+    if (!s || !c || !a) return;
+    const corr = s.corrections || {};
+    const CSTATUS = { ACTIVE: "primary", MINIMISED: "warning", CLOSED: "secondary", EXPIRED: "dark" };
+    body().innerHTML = `<div class="d-flex gap-2 align-items-center mb-3"><label class="meta mb-0" for="ai-days">Period</label><select class="form-select form-select-sm w-auto" id="ai-days">${[7, 30, 90].map((n) => `<option value="${n}" ${n === days ? "selected" : ""}>Last ${n} days</option>`).join("")}</select></div>
+      <div class="stat-grid">${Dash.stat(s.conversations, "Conversations (" + s.days + "d)")}${Dash.stat(s.messages, "Messages (" + s.days + "d)")}${Dash.stat(corr.shown || 0, "Corrections shown")}${Dash.stat((corr.confirm_rate ?? "–") + (corr.confirm_rate != null ? "%" : ""), "Correction accept rate")}${Dash.stat(corr.learned_aliases || 0, "Learned aliases")}</div>
+      <div class="row g-3 mt-1"><div class="col-lg-7"><div class="panel h-100"><h2 class="h6">Recent conversations</h2>
+        ${c.conversations.length ? Dash.table(["Started", "Title", "Who", "Msgs", "Status", "Last active"],
+          c.conversations.map((v) => `<tr data-conv="${v.id}" style="cursor:pointer"><td class="meta">${v.created_at ? App.timeAgo(v.created_at) : "–"}</td><td>${App.esc(v.title || "(untitled)")}</td><td>${App.esc(v.user)}</td><td>${v.messages}</td><td><span class="badge text-bg-${CSTATUS[v.status] || "secondary"}">${v.status}</span></td><td class="meta">${v.last_activity_at ? App.timeAgo(v.last_activity_at) : "–"}</td></tr>`))
+          : '<p class="meta mb-0">No conversations in this period.</p>'}
+        <div id="chat-detail" class="mt-3"></div></div></div>
+      <div class="col-lg-5"><div class="panel h-100"><h2 class="h6">Learned corrections</h2>
+        <p class="meta">When the assistant says "I read X as Y", the user's next reply decides: confirmed corrections become aliases the parser applies automatically; rejected ones are never guessed again.</p>
+        ${a.aliases.length ? Dash.table(["Typed", "Read as", "Kind", "Shown", "✓", "✗", "Status"],
+          a.aliases.map((r) => `<tr><td><code>${App.esc(r.typed)}</code></td><td>${App.esc(r.meant)}</td><td>${r.kind}</td><td>${r.shown}</td><td>${r.confirmations}</td><td>${r.rejections}</td><td>${r.active ? '<span class="badge text-bg-success">active</span>' : '<span class="badge text-bg-secondary">watching</span>'}</td></tr>`))
+          : '<p class="meta mb-0">No corrections yet — they appear once the assistant guesses a misspelled word.</p>'}</div></div></div>`;
+    const sel = body().querySelector("#ai-days");
+    if (sel) sel.onchange = () => { days = Number(sel.value); load(); };
+  }
+
+  async function loadChatDetail(cid) {
+    const box = el.querySelector("#chat-detail");
+    if (!box) return;
+    box.innerHTML = '<p class="meta">Loading conversation…</p>';
+    const d = await App.call("/admin/ai/chat/conversations/" + cid);
+    if (!d || !box.isConnected) return;
+    const c = d.conversation;
+    box.innerHTML = `<div class="panel" style="background:var(--cream,#faf7f2)"><h2 class="h6">${App.esc(c.title || "Conversation #" + c.id)} <span class="meta fw-normal">— ${App.esc(c.user)} &middot; ${c.messages} msgs</span></h2>
+      <div style="max-height:420px;overflow-y:auto" class="d-flex flex-column gap-2">${d.messages.map((m) => `
+        <div class="small p-2 rounded ${m.role === "user" ? "align-self-end" : "align-self-start"}" style="max-width:92%;background:${m.role === "user" ? "var(--gold,#d4af37)" : "#fff"};${m.role === "user" ? "color:#1a1a1a" : ""}">
+          <div class="fw-semibold mb-1" style="font-size:.72rem;opacity:.7">${m.role === "user" ? "Customer" : "Assistant"} · ${m.at ? App.timeAgo(m.at) : ""}</div>
+          <div style="white-space:pre-wrap">${App.esc(m.content)}</div>
+          ${(m.filters || []).length ? `<div class="mt-1">${m.filters.map((f) => `<span class="status-pill me-1" style="font-size:.7rem">${App.esc(f)}</span>`).join("")}</div>` : ""}
+        </div>`).join("")}</div></div>`;
+  }
+
   async function load() {
     body().innerHTML = '<p class="meta">Loading…</p>';
     if (tab === "overview") await loadOverview();
     else if (tab === "models") await loadModels();
     else if (tab === "intelligence") await loadIntelligence();
     else if (tab === "predictions") await loadPredictions();
+    else if (tab === "chats") await loadChats();
     else await loadActivity();
   }
 
@@ -131,6 +172,8 @@ Dash.register("admin", { id: "ai", label: "AI intelligence", icon: "bi-cpu", asy
     if (rb) { const r = await App.call("/admin/ai/engine/models/" + rb.dataset.rollback + "/rollback", { method: "POST" }); if (r) load(); return; }
     const ac = e.target.closest("[data-activate]");
     if (ac) { const [key, ver] = ac.dataset.activate.split(":"); const r = await App.call(`/admin/ai/engine/models/${key}/versions/${ver}/activate`, { method: "POST" }); if (r) load(); return; }
+    const cv = e.target.closest("[data-conv]");
+    if (cv) { loadChatDetail(cv.dataset.conv); return; }
   });
   paintTabs();
   await load();

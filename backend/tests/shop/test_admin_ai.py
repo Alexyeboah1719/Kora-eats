@@ -58,3 +58,36 @@ def test_overview_is_admin_only_and_validated(admin, shopper, client):
     assert admin.get("/api/admin/ai/overview", params={"days": 0}).status_code == 422
     assert admin.get("/api/admin/ai/overview", params={"days": 400}).status_code == 422
     assert shopper.get("/api/admin/ai/overview").status_code == 403 and client.get("/api/admin/ai/overview").status_code == 401
+
+
+def test_chat_monitoring_endpoints(admin, client, world, make_user, login, db):
+    from app.models.ai import ChatAlias
+    me = login(make_user("chatter@example.com"))
+    r = me.post("/api/ai/chat", json={"message": "i want jolef chicken"})
+    assert r.status_code == 200 and r.json()["conversation_id"]
+    cid = r.json()["conversation_id"]
+    me.post("/api/ai/chat", json={"message": "yes show me", "conversation_id": cid})
+
+    s = admin.get("/api/admin/ai/chat/stats", params={"days": 30}).json()
+    assert s["conversations"] >= 1 and s["messages"] >= 2
+    assert s["corrections"]["shown"] >= 1 and s["corrections"]["confirmed"] >= 1
+    assert s["corrections"]["learned_aliases"] >= 1
+
+    lst = admin.get("/api/admin/ai/chat/conversations", params={"days": 30}).json()["conversations"]
+    mine = next(c for c in lst if c["id"] == cid)
+    assert mine["messages"] == 4 and mine["user"] == "chatter@example.com"
+
+    det = admin.get(f"/api/admin/ai/chat/conversations/{cid}").json()
+    assert det["conversation"]["id"] == cid and len(det["messages"]) == 4
+    assert det["messages"][0]["role"] == "user" and "jolef" in det["messages"][0]["content"]
+    assert admin.get("/api/admin/ai/chat/conversations/999999").status_code == 404
+
+    al = admin.get("/api/admin/ai/chat/aliases").json()["aliases"]
+    row = next(a for a in al if a["typed"] == "jolef")
+    assert row["meant"] == "jollof" and row["active"] and row["confirmations"] >= 1
+
+
+def test_chat_endpoints_admin_only(admin, shopper):
+    assert shopper.get("/api/admin/ai/chat/stats").status_code == 403
+    assert shopper.get("/api/admin/ai/chat/conversations").status_code == 403
+    assert shopper.get("/api/admin/ai/chat/aliases").status_code == 403

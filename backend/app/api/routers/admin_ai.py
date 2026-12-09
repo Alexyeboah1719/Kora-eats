@@ -9,11 +9,11 @@ from app.api.deps import require_roles
 from app.core.errors import api_error
 from app.core.timeutil import utcnow
 from app.db.session import get_db
-from app.models.ai import AiConversation, CustomerPreference, RecommendationEvent
+from app.models.ai import AiConversation, AiMessage, AiTrainingRun, ChatAlias, CustomerPreference, RecommendationEvent
 from app.models.catalog import ApprovalStatus, Category, MenuItem, Vendor
 from app.models.orders import Order, OrderItem
 from app.models.riders import DeliveryRider
-from app.models.user import UserRole
+from app.models.user import User, UserRole
 from app.services import dispatch_service as dsp, forecast_service as fc
 from app.services.analytics_service import COUNTED
 from app.services.recommend.scoring import weights
@@ -269,3 +269,82 @@ def ai_activity(limit: int = Query(30, ge=1, le=100), db: Session = Depends(get_
                          "total": sum(rec_kinds.values())},
             "last_7d": {"assistant_messages": assistant_msgs, "conversations_started": convs},
             "training_runs": [_run_out(r) for r in runs]}
+
+
+# ---------------------------------------------------------------- chat monitoring
+def _conv_out(c: AiConversation, email: str | None, n_msgs: int) -> dict:
+    return {"id": c.id, "title": c.title, "status": c.status,
+            "user": email or ("guest" if c.guest_token else "anonymous"),
+            "messages": n_msgs, "last_activity_at": c.last_activity_at.isoformat() if c.last_activity_at else None,
+            "created_at": c.created_at.isoformat() if c.created_at else None}
+
+
+@router.get("/chat/stats")
+def chat_stats(days: int = Query(30, ge=1, le=365), db: Session = Depends(get_db)):
+    """Assistant chat volume + how the 'did you mean' corrections are performing."""
+    since = utcnow() - timedelta(days=days)
+    convs = db.scalar(select(func.count()).select_from(AiConversation)
+                      .where(AiConversation.created_at >= since)) or 0
+    guests = db.scalar(select(func.count()).select_from(AiConversation)
+                       .where(AiConversation.created_at >= since, AiConversation.user_id.is_(None))) or 0
+    msgs = db.scalar(select(func.count()).select_from(AiMessage)
+                     .where(AiMessage.created_at >= since)) or 0
+    user_msgs = db.scalar(select(func.count()).select_from(AiMessage)
+                          .where(AiMessage.created_at >= since, AiMessage.role == "user")) or 0
+    alias_tot = db.execute(select(func.coalesce(func.sum(ChatAlias.shown), 0),
+                                  func.coalesce(func.sum(ChatAlias.confirmations), 0),
+                                  func.coalesce(func.sum(ChatAlias.rejections), 0))).one()
+    learned = db.scalar(select(func.count()).select_from(ChatAlias)
+                        .where(ChatAlias.confirmations > ChatAlias.rejections,
+                               ChatAlias.confirmations >= 1)) or 0
+    return {"days": days, "conversations": convs, "guest_conversations": guests,
+            "signed_in_conversations": convs - guests, "messages": msgs, "user_messages": user_msgs,
+            "corrections": {"shown": int(alias_tot[0]), "confirmed": int(alias_tot[1]),
+                            "rejected": int(alias_tot[2]),
+                            "confirm_rate": _rate(int(alias_tot[1]), int(alias_tot[0])),
+                            "learned_aliases": learned}}
+
+
+@router.get("/chat/conversations")
+def chat_conversations(days: int = Query(30, ge=1, le=365), limit: int = Query(50, ge=1, le=200),
+                       db: Session = Depends(get_db)):
+    """Recent assistant conversations, newest activity first."""
+    since = utcnow() - timedelta(days=days)
+    counts = dict(db.execute(select(AiMessage.conversation_id, func.count())
+                             .group_by(AiMessage.conversation_id)).all())
+    rows = db.scalars(select(AiConversation).where(AiConversation.created_at >= since)
+                      .order_by(AiConversation.last_activity_at.desc().nullslast(),
+                                AiConversation.id.desc()).limit(limit)).all()
+    uids = [c.user_id for c in rows if c.user_id]
+    emails = dict(db.execute(select(User.id, User.email).where(User.id.in_(uids))).all()) if uids else {}
+    return {"conversations": [_conv_out(c, emails.get(c.user_id), counts.get(c.id, 0)) for c in rows]}
+
+
+@router.get("/chat/conversations/{conversation_id}")
+def chat_conversation_detail(conversation_id: int, db: Session = Depends(get_db)):
+    conv = db.get(AiConversation, conversation_id)
+    if conv is None:
+        raise api_error(404, "not_found", "Conversation not found.")
+    email = None
+    if conv.user_id:
+        u = db.get(User, conv.user_id)
+        email = u.email if u else None
+    msgs = db.scalars(select(AiMessage).where(AiMessage.conversation_id == conv.id)
+                      .order_by(AiMessage.id)).all()
+    return {"conversation": _conv_out(conv, email, len(msgs)),
+            "messages": [{"role": m.role, "content": m.content, "filters": m.filters or [],
+                          "items": m.item_ids or [], "at": m.created_at.isoformat() if m.created_at else None}
+                         for m in msgs]}
+
+
+@router.get("/chat/aliases")
+def chat_aliases(limit: int = Query(100, ge=1, le=500), db: Session = Depends(get_db)):
+    """Every correction the assistant has shown and how users responded — the parser's
+    learned vocabulary. Active aliases (confirmed > rejected) are applied automatically."""
+    rows = db.scalars(select(ChatAlias).order_by(ChatAlias.confirmations.desc(),
+                                                 ChatAlias.shown.desc()).limit(limit)).all()
+    return {"aliases": [{"typed": r.typed, "meant": r.meant, "kind": r.kind, "shown": r.shown,
+                         "confirmations": r.confirmations, "rejections": r.rejections,
+                         "active": r.confirmations > r.rejections and r.confirmations >= 1,
+                         "last_seen_at": r.last_seen_at.isoformat() if r.last_seen_at else None}
+                        for r in rows]}
