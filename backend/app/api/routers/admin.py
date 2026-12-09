@@ -1,6 +1,5 @@
 """Admin APIs (/api/admin/*). Every route here requires the ADMIN role."""
 from fastapi import APIRouter, BackgroundTasks, Depends
-from fastapi.responses import FileResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -8,7 +7,7 @@ from app.api.deps import require_roles
 from app.core import cache
 from app.core.errors import api_error
 from app.core.timeutil import utcnow
-from app.core.uploads import private_dir
+from app.core.uploads import serve_private
 from app.db.session import get_db
 from app.models.catalog import ApprovalStatus, Vendor
 from app.models.user import User, UserRole
@@ -47,9 +46,9 @@ def _get(db: Session, vendor_id: int) -> Vendor:
 def download_document(vendor_id: int, doc_id: int, db: Session = Depends(get_db)):
     v = _get(db, vendor_id)
     d = next((x for x in v.documents if x.id == doc_id), None)
-    if d is None or not (private_dir() / d.stored_name).is_file():
+    if d is None:
         raise api_error(404, "not_found", "Document not found.")
-    return FileResponse(private_dir() / d.stored_name, filename=d.original_name)
+    return serve_private(db, d.stored_name, d.original_name)
 
 
 @router.post("/vendors/{vendor_id}/approve", response_model=MessageResponse)

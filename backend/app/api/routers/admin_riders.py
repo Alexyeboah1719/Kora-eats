@@ -1,5 +1,4 @@
 from fastapi import APIRouter, BackgroundTasks, Depends
-from fastapi.responses import FileResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -7,7 +6,7 @@ from app.api.deps import require_roles
 from app.api.routers.rider import rider_out
 from app.core.errors import api_error
 from app.core.timeutil import utcnow
-from app.core.uploads import private_dir
+from app.core.uploads import serve_private
 from app.db.session import get_db
 from app.models.catalog import ApprovalStatus
 from app.models.riders import DeliveryRider
@@ -40,9 +39,9 @@ def list_riders(status: str | None = None, db: Session = Depends(get_db)):
 @router.get("/{rider_id}/document")
 def document(rider_id: int, db: Session = Depends(get_db)):
     r = _get(db, rider_id)
-    if not r.id_document or not (private_dir() / r.id_document).is_file():
+    if not r.id_document:
         raise api_error(404, "not_found", "No document uploaded.")
-    return FileResponse(private_dir() / r.id_document, filename=r.id_document_name or "id-document")
+    return serve_private(db, r.id_document, r.id_document_name or "id-document")
 
 
 @router.post("/{rider_id}/approve", response_model=MessageResponse)

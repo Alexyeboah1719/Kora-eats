@@ -8,7 +8,6 @@ from decimal import Decimal
 from typing import Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, UploadFile
-from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -16,7 +15,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import get_current_user, require_roles
 from app.core.errors import api_error
 from app.core.rate_limit import rate_limit
-from app.core.uploads import private_dir, save_private_document
+from app.core.uploads import save_private_document, serve_private
 from app.db.session import get_db
 from app.models.finance import REFUND_REASON_LABELS, RefundReason, RefundRequest, RefundStatus
 from app.models.orders import Order
@@ -50,7 +49,7 @@ async def create(order_id: int = Form(...), reason: str = Form(...), explanation
     """Ask for a refund. For cash orders `payout_*` fields say where to send the money."""
     evidence_name = None
     if evidence is not None and evidence.filename:
-        stored, _original = save_private_document(evidence)
+        stored, _original = save_private_document(evidence, db)
         evidence_name = stored
     payout = None
     if account_number:
@@ -112,9 +111,9 @@ def admin_detail(refund_id: int, db: Session = Depends(get_db)):
 @admin_router.get("/{refund_id}/evidence")
 def evidence(refund_id: int, db: Session = Depends(get_db)):
     r = db.get(RefundRequest, refund_id)
-    if r is None or not r.evidence_name or not (private_dir() / r.evidence_name).is_file():
+    if r is None or not r.evidence_name:
         raise api_error(404, "not_found", "No evidence uploaded.")
-    return FileResponse(private_dir() / r.evidence_name, filename=r.evidence_name)
+    return serve_private(db, r.evidence_name, r.evidence_name)
 
 
 class ApproveIn(BaseModel):

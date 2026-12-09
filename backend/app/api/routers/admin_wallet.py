@@ -3,7 +3,6 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Query, UploadFile
-from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
@@ -12,7 +11,7 @@ from app.api.deps import require_roles
 from app.core.errors import api_error
 from app.core.rate_limit import rate_limit
 from app.core.timeutil import utcnow
-from app.core.uploads import private_dir, save_private_document
+from app.core.uploads import save_private_document, serve_private
 from app.db.session import get_db
 from app.models.catalog import Vendor
 from app.models.orders import Order, OrderStatus as S
@@ -179,7 +178,7 @@ async def withdrawal_proof(withdrawal_id: int, file: UploadFile = File(...), adm
     w = db.get(Withdrawal, withdrawal_id)
     if w is None:
         raise api_error(404, "not_found", "Withdrawal not found.")
-    stored, _original = save_private_document(file)
+    stored, _original = save_private_document(file, db)
     w.proof_url = f"upload:{stored}"
     audit_service.record(db, "withdrawal_proof_uploaded", admin.id, detail=f"{w.reference} {stored}")
     db.commit()
@@ -190,10 +189,9 @@ async def withdrawal_proof(withdrawal_id: int, file: UploadFile = File(...), adm
 def withdrawal_proof_file(withdrawal_id: int, db: Session = Depends(get_db)):
     w = db.get(Withdrawal, withdrawal_id)
     name = (w.proof_url or "")[7:] if w and (w.proof_url or "").startswith("upload:") else None
-    path = private_dir() / name if name else None
-    if path is None or not path.is_file():
+    if name is None:
         raise api_error(404, "not_found", "No receipt uploaded.")
-    return FileResponse(path, filename=name)
+    return serve_private(db, name, name)
 
 
 class RejectIn(BaseModel):

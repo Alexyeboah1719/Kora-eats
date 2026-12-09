@@ -79,7 +79,7 @@ def application(r: DeliveryRider = Depends(owned_rider)):
 
 @router.post("/id-document")
 def upload_id(file: UploadFile = File(...), r: DeliveryRider = Depends(owned_rider), db: Session = Depends(get_db)):
-    r.id_document, r.id_document_name = save_private_document(file)
+    r.id_document, r.id_document_name = save_private_document(file, db)
     db.commit()
     return rider_out(r)
 

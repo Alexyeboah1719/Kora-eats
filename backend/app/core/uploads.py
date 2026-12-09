@@ -100,8 +100,10 @@ def save_public_image(file: UploadFile, db=None) -> str:
     return f"/uploads/{name}"
 
 
-def save_private_document(file: UploadFile) -> tuple[str, str]:
-    """Returns (stored_name, original_name). Served only to admins via an authenticated endpoint."""
+def save_private_document(file: UploadFile, db=None) -> tuple[str, str]:
+    """Returns (stored_name, original_name). Served only to admins via an authenticated endpoint.
+    With a session, bytes go to Postgres ("db:<id>") so they survive redeploys; without one,
+    legacy "<uuid>.<ext>" name on the ephemeral disk."""
     data, kind = _read_checked(file, DOC_TYPES)
     if kind != "pdf":                                   # document photos are kept as sent, but must really be images
         try:
@@ -109,6 +111,36 @@ def save_private_document(file: UploadFile) -> tuple[str, str]:
                 im.verify()
         except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
             raise _bad_image()
+    original = (file.filename or "document")[:255]
+    if db is not None:
+        from app.models.files import StoredImage
+        img = StoredImage(data=data, content_type="application/pdf" if kind == "pdf" else CONTENT_TYPES[kind])
+        db.add(img)
+        db.flush()
+        return f"db:{img.id}", original
     name = f"{uuid.uuid4().hex}.{kind}"
     (private_dir() / name).write_bytes(data)
-    return name, (file.filename or "document")[:255]
+    return name, original
+
+
+def _safe_filename(name: str) -> str:
+    return "".join(c if c.isalnum() or c in " ._-" else "_" for c in name)[:200] or "document"
+
+
+def serve_private(db, stored_name: str, download_name: str | None = None):
+    """Serves a private document from Postgres ("db:<id>") or the legacy disk path.
+    Caller is responsible for authorisation — this only fetches bytes."""
+    from fastapi.responses import Response
+    from app.models.files import StoredImage
+    if stored_name.startswith("db:"):
+        img = db.get(StoredImage, stored_name[3:])
+        if img is None:
+            raise api_error(404, "not_found", "Document not found.")
+        return Response(content=img.data, media_type=img.content_type, headers={
+            "Content-Disposition": f'attachment; filename="{_safe_filename(download_name or stored_name)}"',
+            "Cache-Control": "private, no-store"})
+    path = private_dir() / stored_name
+    if not path.is_file():
+        raise api_error(404, "not_found", "Document not found.")
+    from fastapi.responses import FileResponse
+    return FileResponse(path, filename=download_name or stored_name)

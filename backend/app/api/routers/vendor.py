@@ -94,7 +94,7 @@ def upload_document(doc_type: str = Form(...), file: UploadFile = File(...), v: 
         raise api_error(422, "bad_doc_type", "Unknown document type.")
     if len(v.documents) >= MAX_DOCS:
         raise api_error(400, "too_many", f"You can upload up to {MAX_DOCS} documents.")
-    stored, original = save_private_document(file)
+    stored, original = save_private_document(file, db)
     d = VendorDocument(vendor_id=v.id, doc_type=doc_type, original_name=original, stored_name=stored)
     db.add(d)
     db.commit()
