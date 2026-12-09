@@ -6,11 +6,12 @@ from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import require_roles
+from app.core.errors import api_error
 from app.core.timeutil import utcnow
 from app.db.session import get_db
-from app.models.ai import CustomerPreference, RecommendationEvent
-from app.models.catalog import ApprovalStatus, MenuItem, Vendor
-from app.models.orders import Order
+from app.models.ai import AiConversation, CustomerPreference, RecommendationEvent
+from app.models.catalog import ApprovalStatus, Category, MenuItem, Vendor
+from app.models.orders import Order, OrderItem
 from app.models.riders import DeliveryRider
 from app.models.user import UserRole
 from app.services import dispatch_service as dsp, forecast_service as fc
@@ -79,3 +80,192 @@ def overview(days: int = Query(30, ge=1, le=365), db: Session = Depends(get_db))
             "surfaces": surfaces, "top_dishes": [{"dish": d, "vendor": v, "impressions": i, "orders": o} for d, v, i, o in top], "customer_controls": privacy,
             "forecast_coverage": {"approved_vendors": len(per_vendor), **coverage}, "dispatch": dispatch, "ranking_weights": weights(),
             "note": "Aggregated and anonymous. Ranking weights can be changed in Settings."}
+
+
+# ================================================================ ML engine (admin only, real data only)
+from fastapi import BackgroundTasks  # noqa: E402
+from app.db import session as db_session  # noqa: E402
+from app.models.ai import AiMessage, AiModel, AiTrainingRun  # noqa: E402
+from app.ml import engine as ml_engine  # noqa: E402
+
+
+def _model_out(m: AiModel) -> dict:
+    return {"id": m.id, "key": m.key, "name": m.name, "version": m.version, "status": m.status,
+            "metrics": m.metrics, "sample_count": m.sample_count,
+            "trained_at": m.trained_at.isoformat() if m.trained_at else None,
+            "activated_at": m.activated_at.isoformat() if m.activated_at else None, "notes": m.notes}
+
+
+def _run_out(r: AiTrainingRun) -> dict:
+    return {"id": r.id, "model_key": r.model_key, "status": r.status, "triggered_by": r.triggered_by,
+            "metrics": r.metrics, "error": r.error,
+            "started_at": r.started_at.isoformat() if r.started_at else None,
+            "finished_at": r.finished_at.isoformat() if r.finished_at else None}
+
+
+@router.get("/engine/overview")
+def engine_overview(db: Session = Depends(get_db)):
+    """Health of the ML engine: registered models, active versions, recent runs, data gates."""
+    models = db.scalars(select(AiModel).order_by(AiModel.key, AiModel.version.desc())).all()
+    runs = db.scalars(select(AiTrainingRun).order_by(AiTrainingRun.id.desc()).limit(20)).all()
+    by_key: dict[str, list] = {}
+    for m in models:
+        by_key.setdefault(m.key, []).append(_model_out(m))
+    last_run = {k: next((r for r in runs if r.model_key == k), None) for k in ml_engine.SPECS}
+    return {
+        "models": [{"key": k, "name": s["name"], "kind": s["kind"],
+                    "versions": by_key.get(k, []),
+                    "active": next((m for m in by_key.get(k, []) if m["status"] == "ACTIVE"), None),
+                    "last_run": _run_out(last_run[k]) if last_run[k] else None}
+                   for k, s in ml_engine.SPECS.items()],
+        "recent_runs": [_run_out(r) for r in runs[:10]],
+        "data": {"resolved_orders": db.scalar(select(func.count()).select_from(Order)
+                                              .where(Order.status.in_(ml_engine.ml_data.RESOLVED_GOOD | ml_engine.ml_data.RESOLVED_BAD))) or 0},
+        "note": "Models train on real order history only. A version activates automatically only when it beats both the naive baseline and the currently active model on held-out data; otherwise it waits as CHALLENGER/DRAFT for admin review.",
+    }
+
+
+@router.get("/engine/models")
+def engine_models(db: Session = Depends(get_db)):
+    rows = db.scalars(select(AiModel).order_by(AiModel.key, AiModel.version.desc())).all()
+    return {"models": [_model_out(m) for m in rows]}
+
+
+@router.get("/engine/models/{key}/runs")
+def engine_runs(key: str, limit: int = Query(50, ge=1, le=200), db: Session = Depends(get_db)):
+    rows = db.scalars(select(AiTrainingRun).where(AiTrainingRun.model_key == key)
+                      .order_by(AiTrainingRun.id.desc()).limit(limit)).all()
+    return {"runs": [_run_out(r) for r in rows]}
+
+
+def _train_bg(key: str, admin_id) -> None:
+    with db_session.SessionLocal() as s:
+        ml_engine.train(s, key, f"admin:{admin_id}")
+
+
+@router.post("/engine/models/{key}/train")
+def engine_train(key: str, background: BackgroundTasks, user=Depends(require_roles(UserRole.ADMIN)),
+                 db: Session = Depends(get_db)):
+    if key not in ml_engine.SPECS:
+        raise api_error(404, "not_found", "Unknown model.")
+    running = db.scalar(select(func.count()).select_from(AiTrainingRun)
+                        .where(AiTrainingRun.model_key == key, AiTrainingRun.status == "RUNNING")) or 0
+    if running:
+        raise api_error(409, "already_running", "A training run for this model is already in progress.")
+    background.add_task(_train_bg, key, user.id)
+    return {"started": True, "model_key": key}
+
+
+def _activate(db: Session, key: str, version: int | None) -> dict:
+    target = db.scalar(select(AiModel).where(AiModel.key == key, AiModel.version == version)) if version else \
+        db.scalar(select(AiModel).where(AiModel.key == key, AiModel.status == "RETIRED").order_by(AiModel.version.desc()))
+    if target is None or not target.artifact_id:
+        raise api_error(404, "not_found", "No trained version to activate.")
+    for m in db.scalars(select(AiModel).where(AiModel.key == key, AiModel.status == "ACTIVE")):
+        m.status = "RETIRED"
+    target.status = "ACTIVE"
+    target.activated_at = utcnow()
+    db.commit()
+    return _model_out(target)
+
+
+@router.post("/engine/models/{key}/versions/{version}/activate")
+def engine_activate(key: str, version: int, db: Session = Depends(get_db)):
+    return _activate(db, key, version)
+
+
+@router.post("/engine/models/{key}/rollback")
+def engine_rollback(key: str, db: Session = Depends(get_db)):
+    """Re-activate the most recently retired version."""
+    return _activate(db, key, None)
+
+
+@router.get("/intelligence")
+def customer_intelligence(days: int = Query(90, ge=1, le=365), db: Session = Depends(get_db)):
+    """Real aggregates about how customers actually order. Anonymous counts only."""
+    since = utcnow() - timedelta(days=days)
+    per_customer = db.execute(select(Order.customer_id, func.count(Order.id), func.sum(Order.total),
+                                     func.min(Order.created_at), func.max(Order.created_at))
+                              .where(Order.created_at >= since, Order.status.in_(COUNTED))
+                              .group_by(Order.customer_id)).all()
+    n_cust = len(per_customer)
+    repeat = sum(1 for _, c, *_ in per_customer if c > 1)
+    order_counts = [c for _, c, *_ in per_customer]
+    spend = [float(t or 0) for _, _, t, *_ in per_customer]
+    top_items = db.execute(select(MenuItem.name, Category.name, func.count(OrderItem.id), func.sum(OrderItem.line_total))
+                           .join(OrderItem, OrderItem.menu_item_id == MenuItem.id)
+                           .join(Order, Order.id == OrderItem.order_id)
+                           .join(Category, Category.id == MenuItem.category_id)
+                           .where(Order.created_at >= since, Order.status.in_(COUNTED))
+                           .group_by(MenuItem.id, MenuItem.name, Category.name)
+                           .order_by(func.count(OrderItem.id).desc()).limit(10)).all()
+    hourly = {h: 0 for h in range(24)}
+    for (h, n) in db.execute(select(func.extract("hour", Order.created_at), func.count())
+                             .where(Order.created_at >= since, Order.status.in_(COUNTED))
+                             .group_by(func.extract("hour", Order.created_at))):
+        hourly[int(h)] = int(n)
+    dietary = db.execute(select(func.jsonb_array_length(CustomerPreference.dietary), func.count())
+                         .where(func.jsonb_array_length(CustomerPreference.dietary) > 0)
+                         .group_by(func.jsonb_array_length(CustomerPreference.dietary))).all()
+    return {"days": days,
+            "customers": {"active": n_cust, "repeat_rate": _rate(repeat, n_cust),
+                          "avg_orders_per_customer": round(sum(order_counts) / n_cust, 2) if n_cust else 0,
+                          "avg_spend_per_customer": round(sum(spend) / n_cust, 2) if n_cust else 0},
+            "top_dishes": [{"dish": d, "category": c, "orders": int(n), "revenue": float(r or 0)} for d, c, n, r in top_items],
+            "orders_by_hour": [{"hour": h, "orders": hourly[h]} for h in range(24)],
+            "dietary_profile_sizes": [{"needs": int(k), "customers": int(v)} for k, v in dietary]}
+
+
+@router.get("/predictions")
+def predictions(days: int = Query(30, ge=7, le=90), db: Session = Depends(get_db)):
+    """Model predictions + real historical baselines, clearly labelled."""
+    since = utcnow() - timedelta(days=days)
+    resolved = ml_engine.ml_data.RESOLVED_GOOD | ml_engine.ml_data.RESOLVED_BAD
+    outcome = db.execute(select(Order.status, func.count()).where(Order.created_at >= since,
+                                                                  Order.status.in_(resolved)).group_by(Order.status)).all()
+    counts = {s.value: n for s, n in outcome}
+    good = sum(n for s, n in counts.items() if s in {x.value for x in ml_engine.ml_data.RESOLVED_GOOD})
+    bad = sum(n for s, n in counts.items() if s in {x.value for x in ml_engine.ml_data.RESOLVED_BAD})
+    # real delivery-time stats
+    durs = db.execute(select(func.extract("epoch", Order.delivered_at - Order.created_at) / 60)
+                      .where(Order.delivered_at.is_not(None), Order.delivered_at >= since,
+                             Order.status.in_(ml_engine.ml_data.RESOLVED_GOOD))).all()
+    durs = sorted(float(d[0]) for d in durs if d[0] is not None)
+    delivery = {"samples": len(durs),
+                "avg_minutes": round(sum(durs) / len(durs), 1) if durs else None,
+                "p90_minutes": round(durs[int(0.9 * (len(durs) - 1))], 1) if durs else None}
+    # real busy periods (historical, not a model)
+    hourly = {h: 0 for h in range(24)}
+    for h, n in db.execute(select(func.extract("hour", Order.created_at), func.count())
+                           .where(Order.created_at >= since, Order.status.in_(COUNTED))
+                           .group_by(func.extract("hour", Order.created_at))):
+        hourly[int(h)] = int(n)
+    peak = max(hourly.items(), key=lambda kv: kv[1]) if any(hourly.values()) else (None, 0)
+    return {"days": days,
+            "order_outcomes": {"completed": good, "failed_or_cancelled": bad,
+                               "failure_rate": _rate(bad, good + bad)},
+            "delivery_times": delivery,
+            "busy_periods": {"busiest_hour": peak[0], "orders_that_hour": peak[1],
+                             "hourly": [{"hour": h, "orders": hourly[h]} for h in range(24)],
+                             "note": "Historical order counts by hour — measured, not predicted."},
+            "cancellation_model": ml_engine.cancellation_risks(db),
+            "demand_forecast": ml_engine.demand_forecast(db, days=min(days, 14))}
+
+
+@router.get("/activity")
+def ai_activity(limit: int = Query(30, ge=1, le=100), db: Session = Depends(get_db)):
+    """What the AI actually did recently: training runs, recommendation decisions, assistant chats."""
+    since_24h = utcnow() - timedelta(hours=24)
+    since_7d = utcnow() - timedelta(days=7)
+    rec_kinds = {k: n for k, n in db.execute(select(RecommendationEvent.kind, func.count())
+                                             .where(RecommendationEvent.created_at >= since_24h)
+                                             .group_by(RecommendationEvent.kind))}
+    assistant_msgs = db.scalar(select(func.count()).select_from(AiMessage)
+                               .where(AiMessage.role == "assistant", AiMessage.created_at >= since_7d)) or 0
+    convs = db.scalar(select(func.count()).select_from(AiConversation)
+                      .where(AiConversation.created_at >= since_7d)) or 0
+    runs = db.scalars(select(AiTrainingRun).order_by(AiTrainingRun.id.desc()).limit(limit)).all()
+    return {"last_24h": {"recommendation_events": rec_kinds,
+                         "total": sum(rec_kinds.values())},
+            "last_7d": {"assistant_messages": assistant_msgs, "conversations_started": convs},
+            "training_runs": [_run_out(r) for r in runs]}

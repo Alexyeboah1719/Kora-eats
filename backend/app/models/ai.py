@@ -95,3 +95,38 @@ class RecommendationEvent(Base):
     rank: Mapped[int | None] = mapped_column(Integer)
     score: Mapped[float | None] = mapped_column(Float)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class AiModel(Base):
+    """Registry of trained ML models. One row per trained version; at most one ACTIVE per key.
+    The fitted artifact (joblib bytes) lives in stored_images so it survives redeploys."""
+    __tablename__ = "ai_models"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    key: Mapped[str] = mapped_column(String(40), index=True)              # order_cancellation | vendor_demand
+    name: Mapped[str] = mapped_column(String(120))
+    version: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(12), default="DRAFT")      # DRAFT | CHALLENGER | ACTIVE | RETIRED
+    artifact_id: Mapped[str | None] = mapped_column(String(32))           # stored_images.id holding the joblib bytes
+    metrics: Mapped[dict | None] = mapped_column(JSON)                    # honest holdout metrics + baseline comparison
+    sample_count: Mapped[int] = mapped_column(Integer, default=0)
+    trained_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    activated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    notes: Mapped[str | None] = mapped_column(String(300))
+
+    __table_args__ = (Index("ix_ai_models_key_version", "key", "version", unique=True),)
+
+
+class AiTrainingRun(Base):
+    """One training attempt. Every run is recorded — success, failure or skipped — so the
+    dashboard shows real history, never invented numbers."""
+    __tablename__ = "ai_training_runs"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    model_key: Mapped[str] = mapped_column(String(40), index=True)
+    status: Mapped[str] = mapped_column(String(12), default="RUNNING")    # RUNNING | SUCCEEDED | FAILED | SKIPPED
+    triggered_by: Mapped[str] = mapped_column(String(60), default="scheduler")   # scheduler | admin:<id> | cli
+    metrics: Mapped[dict | None] = mapped_column(JSON)
+    error: Mapped[str | None] = mapped_column(String(500))
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

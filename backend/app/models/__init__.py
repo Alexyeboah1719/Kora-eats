@@ -11,7 +11,8 @@ from app.models.payments import DevProviderSession, Payment, PaymentPurpose, Pay
 from app.models.riders import Delivery, DeliveryRider, DeliveryTracking, RiderDecline, VehicleType  # noqa: F401,E402
 from app.models.notifications import Notification, PushSubscription  # noqa: F401,E402
 from app.models.reviews import Review  # noqa: F401,E402
-from app.models.ai import AiConversation, AiMessage, CustomerPreference, RecommendationEvent  # noqa: F401,E402
+from app.models.ai import (AiConversation, AiMessage, AiModel, AiTrainingRun, CustomerPreference,  # noqa: F401,E402
+                          RecommendationEvent)  # noqa: F401,E402
 from app.models.promos import Coupon, CouponType, CouponUsage  # noqa: F401,E402
 from app.models.groups import GroupOrder, GroupOrderItem, GroupOrderMember, GroupOrderPreference, GroupStatus  # noqa: F401,E402
 from app.models.admin import LegalDocument, SupportTicket, SystemSetting, TicketStatus  # noqa: F401,E402
